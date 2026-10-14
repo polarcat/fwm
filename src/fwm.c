@@ -12,6 +12,13 @@
 #include "list.h"
 #include "text.h"
 
+#ifdef __GLIBC__
+#include <execinfo.h> // backtrace()
+#endif
+
+#include <sys/syscall.h> // SYS_gettid
+#include <sys/types.h> // gettid()
+
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -91,20 +98,19 @@ typedef uint8_t strlen_t;
 #define PANEL_SCREEN_GAP 0
 #define ITEM_V_MARGIN 2
 #define ITEM_H_MARGIN 2
-#define TOOLBAR_ITEM_XPAD 2
 
 #define BORDER_WIDTH 2
 #define WINDOW_PAD 0
-#define TOOLBOX_OFFSET 5
+#define TOOLBOX_OFFSET 2
 
 #define WIN_DELAY_US 10000
 
-#ifndef WIN_WIDTH_MIN
-#define WIN_WIDTH_MIN 10
+#ifndef MIN_WIN_WIDTH
+#define MIN_WIN_WIDTH 10
 #endif
 
-#ifndef WIN_HEIGHT_MIN
-#define WIN_HEIGHT_MIN 10
+#ifndef MIN_WIN_HEIGHT
+#define MIN_WIN_HEIGHT 10
 #endif
 
 #define WIN_FLG_SCAN (1 << 0)
@@ -134,7 +140,6 @@ typedef uint8_t strlen_t;
 #define SCR_FLG_SWITCH_WINDOW (1 << 1)
 #define SCR_FLG_SWITCH_WINDOW_NOWARP (1 << 2)
 #define SCR_FLG_CLIENT_RETAG (1 << 3)
-#define SCR_FLG_HMD (1 << 4)
 
 #define TAG_NAME_MAX 32
 
@@ -185,75 +190,9 @@ struct panel {
 	uint8_t refresh;
 };
 
-//#define LEFT_BTN ""
-//#define RIGHT_BTN ""
-//#define TOP_BTN ""
-//#define BOTTOM_BTN ""
-//#define CENTER_BTN ""
-
-#define LEFT_BTN ""
-#define RIGHT_BTN ""
-#define TOP_BTN ""
-#define BOTTOM_BTN ""
-
-#define BTN_MOUSE ""
-#define BTN_CLOSE ""
 #define BTN_MOVE ""
-#define BTN_RESIZE ""
-#define BTN_GRID ""
-#define BTN_LEFT ""
-#define BTN_RIGHT ""
-#define BTN_TOP ""
-#define BTN_BOTTOM ""
-#define BTN_CENTER ""
-#define BTN_EXPAND ""
-//#define BTN_PIN ""
 #define BTN_FLAG ""
 #define BTN_TOOLS ""
-//#define BTN_PLACE "" /* fa-paperclip [&#xf0c6;] */
-#define BTN_PLACE "" /* fa-plus [&#xf067;] */
-#define BTN_RETAG ""
-#define BTN_PIN  "" /* fa-thumb-tack [&#xf08d;] */
-
-#define BTN_HMD "" /* fa-cube [&#xf1b2;] */
-
-struct toolbar_item {
-	const char *str;
-	uint8_t len;
-	uint16_t x;
-	uint16_t w;
-	uint8_t flags;
-};
-
-static struct toolbar_item toolbar_items[] = {
-	{ BTN_CLOSE, slen(BTN_CLOSE), },
-	{ BTN_CENTER, slen(BTN_CENTER), },
-	{ BTN_HMD, slen(BTN_HMD), },
-	{ BTN_FLAG, slen(BTN_FLAG), },
-	{ BTN_LEFT, slen(BTN_LEFT), },
-	{ BTN_RIGHT, slen(BTN_RIGHT), },
-	{ BTN_TOP, slen(BTN_TOP), },
-	{ BTN_BOTTOM, slen(BTN_BOTTOM), },
-	{ BTN_EXPAND, slen(BTN_EXPAND), },
-	{ BTN_RETAG, slen(BTN_RETAG), },
-	{ BTN_PIN, slen(BTN_PIN), },
-	{ BTN_MOVE, slen(BTN_MOVE), },
-	{ BTN_MOUSE, slen(BTN_MOUSE), },
-};
-
-struct toolbar {
-	int16_t x;
-	int16_t y;
-	uint16_t w;
-	uint16_t h;
-	struct panel panel;
-	struct screen *scr;
-	struct client *cli;
-	xcb_keycode_t knext; /* item's navigation */
-	xcb_keycode_t kprev;
-	xcb_keycode_t kenter;
-	xcb_keycode_t kclose; /* hide toolbar */
-};
 
 enum {
 	TOP_LEFT,
@@ -271,7 +210,6 @@ struct toolbox {
 	uint8_t visible;
 	uint16_t x;
 	uint16_t y;
-	uint8_t gravity;
 };
 
 static struct toolbox toolbox;
@@ -326,17 +264,15 @@ struct output {
 struct list_head screens;
 struct screen *curscr;
 struct screen *defscr;
-struct screen *dockscr;
 static xcb_screen_t *rootscr; /* root window details */
 static bool fresh_start;
 static uint16_t root_w;
 static uint16_t root_h;
-static struct toolbar toolbar; /* window toolbar */
 static uint8_t focus_root_;
-static struct client *retag_cli;
-static struct client *motion_cli;
 static int16_t motion_init_x;
 static int16_t motion_init_y;
+static bool motion;
+static bool motion_menu;
 static int16_t save_x_;
 static int16_t save_y_;
 
@@ -361,6 +297,7 @@ struct tag {
 	uint8_t grid2v; /* toggle vertical/horizontal split of 2-cells grid */
 	struct client *anchor;
 	uint8_t flags;
+	xcb_window_t pointer_win;
 };
 
 #define list2tag(item) list_entry(item, struct tag, head)
@@ -401,7 +338,10 @@ struct client {
 	uint8_t busy;
 	uint8_t pos; /* enum winpos */
 	uint64_t ts; /* raise timestamp */
+	uint32_t focus_seq;
 };
+
+uint32_t focus_seq;
 
 #define list2cli(item) list_entry(item, struct client, head)
 #define glob2client(item) list_entry(item, struct client, list)
@@ -441,6 +381,7 @@ enum dir {
 };
 
 struct arg {
+	struct screen *scr;
 	struct client *cli;
 	struct keymap *kmap;
 	uint32_t data;
@@ -454,7 +395,7 @@ static void raise_client(struct arg *);
 static void place_window(struct arg *);
 static void grow_window(struct arg *);
 static void make_grid(struct arg *);
-static void show_toolbar(struct arg *);
+static void show_window_menu(struct arg *arg);
 static void flag_window(struct arg *);
 static void pin_window(struct arg *);
 
@@ -467,7 +408,7 @@ struct keymap {
 	void (*action)(struct arg *);
 	uint32_t arg;
 	struct list_head head;
-	uint16_t alloc;
+	bool allocated;
 };
 
 /* built-in default actions */
@@ -512,8 +453,10 @@ static struct keymap kmap_def[] = {
 	  pin_window, },
 	{ MOD, XK_F3, 0, "mod_f3", "make grid",
 	  make_grid, },
-	{ MOD, XK_F4, 0, "mod_f4", "show toolbar",
-	  show_toolbar, },
+	{ MOD, XK_F4, 0, "mod_f4", "show window menu",
+	  show_window_menu, },
+	{ MOD, XK_w, 0, "mod_w", "show window menu",
+	  show_window_menu, },
 	{ MOD, XK_F2, 0, "mod_f2", "flag window",
 	  flag_window, },
 	{ SHIFT, XK_Delete, 0, "shift_delete", "raise client",
@@ -527,6 +470,10 @@ static struct list_head keymap;
 /* defaults */
 
 enum coloridx {
+	// Indexed colors.
+	COLOR_0,
+	COLOR_1,
+	// These should follow indexed colors.
 	NORMAL_FG,
 	NORMAL_BG,
 	ACTIVE_FG,
@@ -538,6 +485,11 @@ enum coloridx {
 	BORDER_FG,
 	FOCUS_FG,
 	TITLE_FG,
+	TOOLBOX_FG,
+	TOOLBOX_BG,
+	POPUP_BC,
+	// Keep it last.
+	MAX_COLORS,
 };
 
 struct color {
@@ -547,6 +499,8 @@ struct color {
 };
 
 static struct color defcolors[] = {
+	{ "color0", 0, 0xa0a0a0 },
+	{ "color1", 0, 0x90ae2b },
 	{ "normal-fg", 0, 0xa0a0a0 },
 	{ "normal-bg", 0, 0x202020 },
 	{ "active-fg", 0, 0xc0c0c0 },
@@ -558,10 +512,11 @@ static struct color defcolors[] = {
 	{ "border-fg", 0, 0x444444 },
 	{ "focus-fg", 0, 0x41749c },
 	{ "title-fg", 0, 0x90ae2b },
+	{ "toolbox-fg", 0, 0x000000 },
+	{ "toolbox-bg", 0, 0x90ae2b },
+	{ "popup-bc", 0, 0x41749c },
 	{ NULL, 0, 0 },
 };
-
-#define get_color(idx) defcolors[idx].val
 
 static uint16_t menu_w;
 static uint16_t menu_h;
@@ -620,20 +575,156 @@ static xcb_atom_t a_fullscreen;
 static xcb_atom_t a_hidden;
 static xcb_atom_t a_usertime;
 static xcb_atom_t a_ping;
+static xcb_atom_t a_fwm_window_bc;
+static xcb_atom_t a_fwm_window_flags;
 
 static strlen_t actname_max = UCHAR_MAX - 1;
 
 static const char *homedir;
 static uint8_t homelen;
-static struct toolbar_item *focused_item;
-static uint8_t toolbar_pressed;
-static uint8_t ignore_panel;
 
 static uint8_t randrbase;
 
 static void scan_clients(bool rescan);
+static void focus_tag(struct screen *scr, struct tag *tag);
 
 /* ... and the mess begins */
+
+static inline long get_thread_id(void)
+{
+#ifdef SYS_gettid
+	return syscall(SYS_gettid);
+#else
+	return (long)gettid();
+#endif
+}
+
+static inline uint32_t get_color(uint8_t idx)
+{
+	if (idx >= MAX_COLORS) {
+		return defcolors[0].val;
+	} else {
+		return defcolors[idx].val;
+	}
+}
+
+static void set_window_property(xcb_window_t win, xcb_atom_t atom, uint32_t val)
+{
+	xcb_change_property(
+		dpy,
+		XCB_PROP_MODE_REPLACE,
+		win,
+		atom,
+		XCB_ATOM_CARDINAL,
+		32, // format: 32-bit items
+		1, // item count
+		&val
+		);
+}
+
+static uint32_t get_window_property(xcb_window_t win, xcb_atom_t atom)
+{
+	uint32_t val;
+	xcb_get_property_cookie_t c = xcb_get_property(
+				dpy,
+				0, // delete: don't delete it.
+				win,
+				atom,
+				XCB_ATOM_CARDINAL, // expected type.
+				0, // offset, in 32-bit units.
+				1 // length, in 32-bit units.
+				);
+	xcb_get_property_reply_t *r = xcb_get_property_reply(dpy, c, NULL);
+
+	if (r == NULL) {
+		return 0;
+	} else if (r->type != XCB_ATOM_CARDINAL || r->format != 32) {
+		return 0;
+	} else if (xcb_get_property_value_length(r) > (int)sizeof(uint32_t)) {
+		return 0;
+	}
+
+	memcpy(&val, xcb_get_property_value(r), sizeof(val));
+	free(r);
+	return val;
+}
+
+static inline void set_window_bc(xcb_window_t win, uint32_t val)
+{
+	set_window_property(win, a_fwm_window_bc, val);
+}
+
+static inline uint32_t get_window_bc(xcb_window_t win)
+{
+	return get_window_property(win, a_fwm_window_bc);
+}
+
+static inline void set_window_flags(xcb_window_t win, uint32_t val)
+{
+	set_window_property(win, a_fwm_window_flags, val);
+}
+
+static inline uint32_t get_window_flags(xcb_window_t win)
+{
+	return get_window_property(win, a_fwm_window_flags);
+}
+
+// Suppress bad window error for operations on a non-existing windows
+// where returned error value is "BadWindow".
+//
+#define xcb_check2(xcb_fn) {\
+	xcb_void_cookie_t cookie__ = xcb_fn;\
+	xcb_generic_error_t *error__;\
+	if ((error__ = xcb_request_check(dpy, cookie__)) != NULL) {\
+		free(error__);\
+	}\
+}
+
+#define xcb_check(xcb_fn) { xcb_fn; }
+
+static void crash_handler(int sig)
+{
+#ifdef __GLIBC__
+	const char msg[] = "Fatal signal; stack trace:\n";
+	write(STDERR_FILENO, msg, sizeof msg - 1);
+
+	void *frames[64];
+	int count = backtrace(frames, 64);
+	backtrace_symbols_fd(frames, count, STDERR_FILENO);
+
+	_exit(128 + sig);
+#else
+	(void)sig;
+#endif
+}
+
+static void setvar(const char *var, const char *val)
+{
+	FILE *f;
+	char *path;
+	size_t size = sizeof(FWM_SHARED_DIR "/") + strlen(var);
+
+	if ((path = calloc(1, size)) == NULL) {
+		ee("failed to allocate %zu bytes for shmvar, %s\n", size,
+			strerror(errno));
+		return;
+	}
+
+	snprintf(path, size, FWM_SHARED_DIR "/%s", var);
+	if ((f = fopen(path, "w")) == NULL) {
+		ee("failed to open file '%s', %s\n", path, strerror(errno));
+		goto out;
+	}
+
+	if (fputs(val, f) < 0) {
+		ee("failed to set '%s', %s\n", var, strerror(errno));
+	}
+	dd("set '%s' to '%s'\n", path, val);
+
+out:
+	free(path);
+	fclose(f);
+}
 
 static void get_sprop(struct sprop *ret, xcb_window_t win,
 		      enum xcb_atom_enum_t atom, uint32_t len)
@@ -872,7 +963,7 @@ static void set_crtc_brightness(xcb_randr_crtc_t crtc, float brightness)
 		gamma.b[i] <<= shift;
 	}
 
-	c = xcb_randr_set_crtc_gamma_checked(dpy, crtc, gamma.size,
+	c = xcb_randr_set_crtc_gamma(dpy, crtc, gamma.size,
 	 gamma.r, gamma.g, gamma.b);
 
 	e = xcb_request_check(dpy, c);
@@ -913,40 +1004,6 @@ static void root_fade_in(uint32_t speed, struct screen *scr)
 		set_crtc_brightness(scr->crtc, 1.f);
 	else
 		set_root_brightness(1.f);
-}
-
-static struct screen *find_hmd_screen(void)
-{
-	struct list_head *cur;
-	struct screen *scr;
-	ssize_t bytes;
-	int fd;
-	char buf[MAX_OUTPUT_NAME + 1] = {0};
-
-	chdir(homedir);
-
-	if ((fd = open("screens/hmd/name", O_RDONLY)) < 0) {
-		return NULL;
-	}
-
-	if ((bytes = read(fd, buf, sizeof(buf) - 1)) <= 0) {
-		return NULL;
-	}
-
-	buf[bytes - 1] = '\0';
-
-	list_walk(cur, &screens) {
-		scr = list2screen(cur);
-		if (strcmp(scr->name, buf) == 0) {
-			ii("HMD screen '%s' id %u\n", scr->name, scr->id);
-			scr->flags |= SCR_FLG_HMD;
-			return scr;
-		} else {
-			scr->flags &= ~SCR_FLG_HMD;
-		}
-	}
-
-	return NULL;
 }
 
 static void select_default_screen(void)
@@ -994,33 +1051,15 @@ static pid_t win2pid(xcb_window_t win)
 	return pid;
 }
 
-static struct client *pid2dock(pid_t pid)
-{
-	struct list_head *cur_scr;
-	struct list_head *cur_cli;
-
-	list_walk(cur_scr, &screens) {
-		struct screen *scr = list2screen(cur_scr);
-
-		list_walk(cur_cli, &scr->dock) {
-			struct client *cli = list2cli(cur_cli);
-			if (cli->pid == pid)
-				return cli;
-		}
-	}
-
-	ww("client with pid %u not found\n", pid);
-	return NULL;
-}
-
 static struct client *win2cli(xcb_window_t win)
 {
 	struct list_head *cur;
 
 	list_walk(cur, &clients) {
 		struct client *cli = glob2client(cur);
-		if (cli->win == win)
+		if (cli->win == win) {
 			return cli;
+		}
 	}
 
 	return NULL;
@@ -1068,7 +1107,7 @@ static enum winstatus window_status(xcb_window_t win)
 
 static struct client *front_client(struct tag *tag)
 {
-	if (list_empty(&tag->clients))
+	if (tag == NULL || list_empty(&tag->clients))
 		return NULL;
 	else
 		return list2cli(tag->clients.prev);
@@ -1097,7 +1136,7 @@ static struct client *front_client(struct tag *tag)
 static void clear_area(xcb_window_t win, xcb_gcontext_t gc, struct area *area)
 {
 	xcb_change_gc(dpy, gc, XCB_GC_FOREGROUND, &area->color);
-	xcb_poly_fill_rectangle_checked(dpy, win, gc, 1, &area->rect);
+	xcb_poly_fill_rectangle(dpy, win, gc, 1, &area->rect);
 }
 
 static void draw_panel_text(struct panel *panel, struct text *text)
@@ -1208,14 +1247,14 @@ static void border_color(xcb_window_t win, uint32_t color)
 {
 	uint32_t val[1] = { color, };
 	uint16_t mask = XCB_CW_BORDER_PIXEL;
-	xcb_change_window_attributes_checked(dpy, win, mask, val);
+	xcb_change_window_attributes(dpy, win, mask, val);
 }
 
 static void border_width(xcb_window_t win, uint16_t width)
 {
 	uint32_t val[1] = { width, };
 	uint16_t mask = XCB_CONFIG_WINDOW_BORDER_WIDTH;
-	xcb_configure_window_checked(dpy, win, mask, val);
+	xcb_configure_window(dpy, win, mask, val);
 }
 
 static void update_head(struct client *cli)
@@ -1226,6 +1265,7 @@ static void update_head(struct client *cli)
 
 static void init_motion(xcb_window_t win)
 {
+	motion = true;
 	xcb_grab_pointer(dpy, 0, rootscr->root,
 			 XCB_EVENT_MASK_POINTER_MOTION |
 			 XCB_EVENT_MASK_BUTTON_RELEASE,
@@ -1233,19 +1273,109 @@ static void init_motion(xcb_window_t win)
 			 win, XCB_NONE, XCB_CURRENT_TIME);
 }
 
+static struct screen *coord2scr(int16_t x, int16_t y)
+{
+	struct list_head *cur;
+
+	list_walk(cur, &screens) {
+		struct screen *scr = list2screen(cur);
+
+		if (scr->x <= x && x <= (scr->x + scr->w - 1) &&
+		    scr->y <= y && y <= (scr->y + scr->h + panel_height)) {
+			return scr;
+		}
+	}
+
+	return defscr;
+}
+
+static bool pointer2coord(int16_t *x, int16_t *y, xcb_window_t *win)
+{
+	xcb_query_pointer_cookie_t c;
+	xcb_query_pointer_reply_t *r;
+	xcb_window_t child;
+
+	c = xcb_query_pointer(dpy, rootscr->root);
+	r = xcb_query_pointer_reply(dpy, c, NULL);
+
+	if (!r) {
+		*win = XCB_WINDOW_NONE;
+		return false;
+	}
+
+	*x = r->root_x;
+	*y = r->root_y;
+	child = r->child;
+	free(r);
+
+	if (win) {
+		if (child == XCB_WINDOW_NONE) {
+			return false;
+		} else if (window_status(child) != WIN_STATUS_VISIBLE) {
+			ww("ignore win %#x @%d,%d\n", child, *x, *y);
+			*win = XCB_WINDOW_NONE;
+		} else {
+			dd("child win %#x @%d,%d\n", child, *x, *y);
+			*win = child;
+		}
+	}
+
+	return true;
+}
+
+static struct screen *pointer2scr(void)
+{
+	int16_t x;
+	int16_t y;
+
+	if (!pointer2coord(&x, &y, NULL)) {
+		curscr = defscr;
+	} else {
+		curscr = coord2scr(x, y);
+	}
+
+	return curscr;
+}
+
+static struct screen *get_current_screen(void)
+{
+	return pointer2scr();
+}
+
+static xcb_window_t pointer2win(void)
+{
+	int16_t x;
+	int16_t y;
+	xcb_window_t win;
+
+	if (!pointer2coord(&x, &y, &win)) {
+		return XCB_WINDOW_NONE;
+	}
+
+	curscr = coord2scr(x, y);
+	return win;
+}
+
 static void warp_pointer(xcb_window_t win, int16_t x, int16_t y)
 {
 	/* generates enter notify event */
-	xcb_warp_pointer_checked(dpy, XCB_NONE, win, 0, 0, 0, 0, x, y);
+	xcb_warp_pointer(dpy, XCB_NONE, win, 0, 0, 0, 0, x, y);
 }
 
 static void center_pointer(struct client *cli)
 {
-	if (cli->flags & CLI_FLG_POPUP)
-		return;
+	int16_t x;
+	int16_t y;
+	uint8_t offset;
 
-	uint8_t offset = BORDER_WIDTH * 2;
-	warp_pointer(cli->win, cli->w / 2 + offset, cli->h / 2 + offset);
+	if (cli->flags & CLI_FLG_POPUP) {
+		return;
+	}
+
+	offset = BORDER_WIDTH * 2;
+	x = (cli->w / 2 + offset) - MIN_WIN_WIDTH;
+	y = (cli->h / 2 + offset) - MIN_WIN_WIDTH;
+	warp_pointer(cli->win, x, y);
 }
 
 static void restore_window(xcb_window_t win, struct screen **scr,
@@ -1395,9 +1525,6 @@ static void forget_client(struct tag *tag, struct client *cli)
 
 static void release_client(struct client **cli)
 {
-	if (*cli == toolbox.cli)
-		toolbox.cli = NULL;
-
 	store_client(*cli, 1);
 	list_del(&(*cli)->head);
 	list_del(&(*cli)->list);
@@ -1421,35 +1548,6 @@ static void free_client(struct client **ptr)
 	release_client(ptr);
 }
 
-static void update_dock(pid_t pid, char *msg)
-{
-	size_t len;
-	xcb_client_message_event_t e;
-	struct client *cli = pid2dock(pid);
-
-	if (!msg || !cli)
-		return;
-
-	memset(&e, 0, sizeof(e));
-
-	e.response_type = XCB_CLIENT_MESSAGE;
-	e.window = cli->win;
-	e.type = a_protocols;
-	e.format = 8;
-
-	len = strlen(msg);
-
-	if (len > sizeof(e.data.data8) - 1)
-		len = sizeof(e.data.data8) - 1;
-
-	memcpy(e.data.data8, msg, len);
-	xcb_send_event_checked(dpy, 0, cli->win, XCB_EVENT_MASK_NO_EVENT,
-			       (const char *) &e);
-	xcb_flush(dpy);
-
-	tt("win %#x message '%s' len %zu\n", cli->win, msg, len);
-}
-
 #if 0
 static void ping_window(xcb_window_t win, xcb_timestamp_t time)
 {
@@ -1464,7 +1562,7 @@ static void ping_window(xcb_window_t win, xcb_timestamp_t time)
 	e.data.data32[2] = win;
 
 	ii("> ping win %#x time %u (%d)\n", win, time, a_ping);
-	xcb_send_event_checked(dpy, 0, win, XCB_EVENT_MASK_NO_EVENT, (const char *) &e);
+	xcb_send_event(dpy, 0, win, XCB_EVENT_MASK_NO_EVENT, (const char *) &e);
 	xcb_flush(dpy);
 }
 #endif
@@ -1490,22 +1588,6 @@ static struct client *pid2cli(pid_t pid)
 	ii("%s: screen %d geo %dx%d+%d+%d\n", __func__, scr->id, scr->w,\
 	   scr->h, scr->x, scr->y)
 #endif
-
-static struct screen *coord2scr(int16_t x, int16_t y)
-{
-	struct list_head *cur;
-
-	list_walk(cur, &screens) {
-		struct screen *scr = list2screen(cur);
-
-		if (scr->x <= x && x <= (scr->x + scr->w - 1) &&
-		    scr->y <= y && y <= (scr->y + scr->h + panel_height)) {
-			return scr;
-		}
-	}
-
-	return defscr;
-}
 
 static struct client *dock2cli(struct screen *scr, xcb_window_t win)
 {
@@ -1535,64 +1617,20 @@ static struct client *tag2cli(struct tag *tag, xcb_window_t win)
 	return NULL;
 }
 
-static int pointer2coord(int16_t *x, int16_t *y, xcb_window_t *win)
+static struct tag *find_last_tag(struct screen *scr)
 {
-	xcb_query_pointer_cookie_t c;
-	xcb_query_pointer_reply_t *r;
-	xcb_window_t child;
+	struct list_head *cur;
+	struct tag *tag;
 
-	c = xcb_query_pointer(dpy, rootscr->root);
-	r = xcb_query_pointer_reply(dpy, c, NULL);
-
-	if (!r) {
-		*win = XCB_WINDOW_NONE;
-		return -1;
+	if (list_empty(&scr->tags)) {
+		return NULL;
 	}
 
-	*x = r->root_x;
-	*y = r->root_y;
-	child = r->child;
-	free(r);
-
-	if (win) {
-		if (child == XCB_WINDOW_NONE) {
-			return -1;
-		} else if (window_status(child) != WIN_STATUS_VISIBLE) {
-			ww("ignore win %#x @%d,%d\n", child, *x, *y);
-			*win = XCB_WINDOW_NONE;
-		} else {
-			dd("child win %#x @%d,%d\n", child, *x, *y);
-			*win = child;
-		}
+	list_walk(cur, &scr->tags) {
+		tag = list2tag(cur);
 	}
 
-	return 0;
-}
-
-static struct screen *pointer2scr(void)
-{
-	int16_t x;
-	int16_t y;
-
-	if (pointer2coord(&x, &y, NULL) < 0)
-		curscr = defscr;
-	else
-		curscr = coord2scr(x, y);
-
-	return curscr;
-}
-
-static xcb_window_t pointer2win(void)
-{
-	int16_t x;
-	int16_t y;
-	xcb_window_t win;
-
-	if (pointer2coord(&x, &y, &win) < 0)
-		return XCB_WINDOW_NONE;
-
-	curscr = coord2scr(x, y);
-	return win;
+	return tag;
 }
 
 static struct client *pointer2cli(void)
@@ -1600,12 +1638,20 @@ static struct client *pointer2cli(void)
 	struct list_head *head;
 	xcb_window_t win = pointer2win();
 
+	if (curscr->tag == NULL) {
+		if ((curscr->tag = find_last_tag(curscr)) == NULL) {
+			return NULL;
+		}
+		focus_tag(curscr, curscr->tag);
+	}
+
 	list_walk(head, &curscr->tag->clients) {
 		struct client *cli = list2cli(head);
-		if (cli->flags & CLI_FLG_POPUP)
+		if (cli == NULL || cli->flags & CLI_FLG_POPUP) {
 			return NULL;
-		else if (cli->win == win)
+		} else if (cli->win == win) {
 			return cli;
+		}
 	}
 
         return NULL;
@@ -1613,61 +1659,85 @@ static struct client *pointer2cli(void)
 
 static void unfocus_window(xcb_window_t win)
 {
-	if (win == XCB_WINDOW_NONE)
+	if (win == XCB_WINDOW_NONE) {
 		return;
-	else if (win == toolbar.panel.win)
-		return;
-	else
-		border_color(win, get_color(BORDER_FG));
+	}
 
-	xcb_window_t tmp = XCB_WINDOW_NONE;
-	xcb_change_property(dpy, XCB_PROP_MODE_REPLACE, rootscr->root,
-			    a_active_win, XCB_ATOM_WINDOW, 32, 1, &tmp);
+	border_color(win, get_color(BORDER_FG));
+	xcb_flush(dpy);
 }
 
 static void focus_window(xcb_window_t win)
 {
 	if (fresh_start) {
 		return;
-	} else if (win == toolbar.panel.win) {
-		return;
-	} else if (retag_cli && retag_cli->win == win) {
-		border_color(win, get_color(ALERT_BG));
-	} else {
-		border_color(win, get_color(FOCUS_FG));
 	}
 
-	xcb_change_property_checked(dpy, XCB_PROP_MODE_REPLACE,
-				    rootscr->root, a_active_win,
-				    XCB_ATOM_WINDOW, 32, 1, &win);
-	xcb_set_input_focus_checked(dpy, XCB_NONE, win, XCB_CURRENT_TIME);
+	border_color(win, get_color(FOCUS_FG));
+	xcb_change_property(dpy, XCB_PROP_MODE_REPLACE, rootscr->root,
+		a_active_win, XCB_ATOM_WINDOW, 32, 1, &win);
+	xcb_set_input_focus(dpy, XCB_NONE, win, XCB_CURRENT_TIME);
 	print_title(curscr, win);
 }
 
-static void unfocus_clients(struct tag *tag)
+static void focus_client(struct client *cli)
 {
+	cli->focus_seq = focus_seq++;
+	focus_window(cli->win);
+}
+
+static xcb_window_t last_focused_window(struct tag *tag)
+{
+	uint32_t seq = 0;
+	xcb_window_t win = XCB_WINDOW_NONE;
 	struct list_head *cur;
 
 	list_walk(cur, &tag->clients) {
 		struct client *cli = list2cli(cur);
-		unfocus_window(cli->win);
+		if (seq < cli->focus_seq) {
+			seq = cli->focus_seq;
+			win = cli->win;
+		}
 	}
+
+	return win;
 }
 
 static void raise_window(xcb_window_t win)
 {
-	uint32_t val[1] = { XCB_STACK_MODE_ABOVE, };
-	uint16_t mask = XCB_CONFIG_WINDOW_STACK_MODE;
+	if (!fresh_start) {
+		uint32_t val[1] = { XCB_STACK_MODE_ABOVE, };
+		uint16_t mask = XCB_CONFIG_WINDOW_STACK_MODE;
+		xcb_configure_window(dpy, win, mask, val);
+	}
+}
 
-	if (!fresh_start)
-		xcb_configure_window_checked(dpy, win, mask, val);
+static void center_window_pointer(xcb_window_t win)
+{
+	int16_t x;
+	int16_t y;
+	uint8_t offset;
+	xcb_get_geometry_reply_t *g;
+
+	g = xcb_get_geometry_reply(dpy, xcb_get_geometry(dpy, win), NULL);
+	if (g == NULL) {
+		return;
+	}
+
+	offset = BORDER_WIDTH * 2;
+	x = (g->width / 2 + offset) - MIN_WIN_WIDTH;
+	y = (g->height / 2 + offset) - MIN_WIN_WIDTH;
+	warp_pointer(win, x, y);
+	focus_window(win);
+	free(g);
 }
 
 static void pin_window(struct arg *arg)
 {
-	if (!arg || !arg->cli) {
+	if (arg == NULL || arg->cli == NULL) {
 		return;
-	} else if (curscr && curscr->tag) {
+	}
+	if (curscr != NULL && curscr->tag != NULL) {
 		curscr->tag->prev = arg->cli;
 	}
 }
@@ -1798,7 +1868,7 @@ static uint16_t adjust_w(struct screen *scr, uint16_t w)
 	if (w > scr->w) {
 		scr->panel.refresh = 1;
 		return scr->w - 2 * BORDER_WIDTH;
-	} else if (w < WIN_WIDTH_MIN) {
+	} else if (w < MIN_WIN_WIDTH) {
 		return scr->w / 2 - 2 * BORDER_WIDTH;
 	}
 	return w;
@@ -1809,7 +1879,7 @@ static uint16_t adjust_h(struct screen *scr, uint16_t h)
 	if (h > scr->h) {
 		scr->panel.refresh = 1;
 		return scr->h - 2 * BORDER_WIDTH;
-	} else if (h < WIN_HEIGHT_MIN) {
+	} else if (h < MIN_WIN_HEIGHT) {
 		return scr->h / 2 - 2 * BORDER_WIDTH;
 	}
 	return h;
@@ -1837,7 +1907,7 @@ static inline void recalc_client_pos(struct client *cli)
 	val[0] = cli->x;
 	val[1] = cli->y;
 	mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
-	xcb_configure_window_checked(dpy, cli->win, mask, val);
+	xcb_configure_window(dpy, cli->win, mask, val);
 }
 
 static void window_moveresize(xcb_window_t win, int16_t x, int16_t y,
@@ -1852,7 +1922,7 @@ static void window_moveresize(xcb_window_t win, int16_t x, int16_t y,
 	val[3] = h;
 	mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
 	mask |= XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-	xcb_configure_window_checked(dpy, win, mask, val);
+	xcb_configure_window(dpy, win, mask, val);
 }
 
 static void adjust_window_geom(xcb_window_t win, int16_t x, int16_t y,
@@ -1920,73 +1990,40 @@ static int toolbox_obscured(struct client *cli, int16_t x, int16_t y)
 	return 0;
 }
 
-static int find_toolbox(struct client *cli)
+static bool find_toolbox(struct client *cli)
 {
-	int16_t xx = curscr->x;
-	uint16_t ww = curscr->x + curscr->w;
-	int16_t yy = curscr->y;
-	uint16_t hh = curscr->y + curscr->h;
-	uint16_t toolbox_size = toolbox.size + TOOLBOX_OFFSET;
+	uint16_t box_size = toolbox.size + TOOLBOX_OFFSET * 2 + BORDER_WIDTH;
 
-	if (cli->x + cli->w >= xx && cli->x + cli->w <= ww &&
-	 cli->y >= yy && cli->y <= hh &&
-	 !toolbox_obscured(cli, cli->x + cli->w - toolbox_size, cli->y)) {
-		toolbox.x = cli->x + cli->w - toolbox_size;
-		toolbox.y = cli->y + TOOLBOX_OFFSET;
-		toolbox.gravity = TOP_RIGHT;
-		dd("TOP RIGHT is OK win %#x\n", cli->win);
-	} else if (cli->x >= xx && cli->x <= ww &&
-	    cli->y >= yy && cli->y <= hh &&
-	    !toolbox_obscured(cli, cli->x, cli->y)) {
-		toolbox.x = cli->x + TOOLBOX_OFFSET;
-		toolbox.y = cli->y + TOOLBOX_OFFSET;
-		toolbox.gravity = TOP_LEFT;
-		dd("TOP LEFT is OK win %#x\n", cli->win);
-	} else if (cli->x + cli->w >= xx && cli->x + cli->w <= ww &&
-	 cli->y + cli->h >= yy && cli->y + cli->h <= hh &&
-	 !toolbox_obscured(cli, cli->x + cli->w - toolbox_size,
-	 cli->y + cli->h - toolbox_size)) {
-		toolbox.x = cli->x + cli->w - toolbox_size;
-		toolbox.y = cli->y + cli->h - toolbox_size;
-		toolbox.gravity = BOTTOM_RIGHT;
-		dd("BOT RIGHT is OK win %#x\n", cli->win);
-	} else if (cli->x >= xx && cli->x <= ww &&
-	 cli->y + cli->h >= yy && cli->y + cli->h <= hh &&
-	 !toolbox_obscured(cli, cli->x, cli->y + cli->h - toolbox_size)) {
-		toolbox.x = cli->x + TOOLBOX_OFFSET;
-		toolbox.y = cli->y + cli->h - toolbox_size;
-		toolbox.gravity = BOTTOM_LEFT;
-		dd("BOT LEFT is OK win %#x\n", cli->win);
+	if (!toolbox_obscured(cli, cli->x + cli->w - box_size, cli->y)) {
+		toolbox.x = cli->w - box_size;
+		toolbox.y = TOOLBOX_OFFSET;
+		dd("TOP RIGHT win %#x at (%d %d)\n", cli->win, toolbox.x,
+			toolbox.y);
+	} else if (!toolbox_obscured(cli, cli->x, cli->y)) {
+		toolbox.x = TOOLBOX_OFFSET;
+		toolbox.y = TOOLBOX_OFFSET;
+		dd("TOP LEFT win %#x at (%d %d)\n", cli->win, toolbox.x,
+			toolbox.y);
+	} else if (!toolbox_obscured(cli, cli->x + cli->w - box_size,
+			cli->y + cli->h - box_size)) {
+		toolbox.x = cli->w - box_size;
+		toolbox.y = cli->h - box_size;
+		dd("BOTTOM RIGHT win %#x at (%d %d)\n", cli->win, toolbox.x,
+			toolbox.y);
+	} else if (!toolbox_obscured(cli, cli->x,
+		cli->y + cli->h - box_size)) {
+		toolbox.x = cli->w - box_size;
+		toolbox.y = cli->h - box_size;
+		dd("BOTTOM LEFT win %#x at (%d %d)\n", cli->win, toolbox.x,
+			toolbox.y);
 	} else {
-		ww("no toolbox for win %#x geo %ux%u+%d+%d scr %u tag '%s'\n",
-		   cli->win, cli->x, cli->y, cli->w, cli->h, cli->scr->id,
-		   cli->scr->tag->name);
-		return 0;
+		ww("no toolbox for %#x geo (%u %u) (+%d +%d) scr %u tag '%s'\n",
+			cli->win, cli->x, cli->y, cli->w, cli->h, cli->scr->id,
+			cli->scr->tag->name);
+		return false;
 	}
 
-	return 1;
-}
-
-static void hide_toolbox()
-{
-	toolbox.visible = 0;
-
-	if (toolbox.win != XCB_WINDOW_NONE)
-		xcb_unmap_window_checked(dpy, toolbox.win);
-}
-
-static void move_toolbox(struct client *cli)
-{
-	uint32_t val[2];
-	uint32_t mask;
-
-	if (!find_toolbox(cli))
-		return;
-
-	val[0] = toolbox.x;
-	val[1] = toolbox.y;
-	mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
-	xcb_configure_window_checked(dpy, toolbox.win, mask, val);
+	return true;
 }
 
 static void draw_toolbox(const char *str, uint8_t len)
@@ -1998,7 +2035,7 @@ static void draw_toolbox(const char *str, uint8_t len)
 	uint16_t w;
 	uint16_t h;
 
-	area.color = get_color(NOTICE_BG);
+	area.color = get_color(TOOLBOX_BG);
 	area.rect.x = 1;
 	area.rect.y = 1;
 	area.rect.width = toolbox.size - ITEM_V_MARGIN;
@@ -2027,29 +2064,67 @@ static void draw_toolbox(const char *str, uint8_t len)
 	draw_text_xcb(&xcb, toolbox.text);
 }
 
-static void show_toolbox(struct client *cli)
+static void destroy_toolbox(void)
+{
+	if (toolbox.win != XCB_WINDOW_NONE) {
+		xcb_destroy_window(dpy, toolbox.win);
+		toolbox.cli = NULL;
+		toolbox.win = XCB_WINDOW_NONE;
+		if (toolbox.gc != XCB_NONE) {
+			xcb_free_gc(dpy, toolbox.gc);
+			toolbox.gc = XCB_NONE;
+		}
+	}
+}
+
+static void create_toolbox(void)
 {
 	uint32_t val[2];
 	uint32_t mask;
+
+	toolbox.size = panel_height;
+	toolbox.win = xcb_generate_id(dpy);
+	mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
+	val[0] = get_color(TOOLBOX_BG);
+	val[1] = XCB_EVENT_MASK_BUTTON_PRESS;
+	val[1] |= XCB_EVENT_MASK_BUTTON_RELEASE;
+	val[1] |= XCB_EVENT_MASK_LEAVE_WINDOW;
+	val[1] |= XCB_EVENT_MASK_KEY_PRESS;
+	val[1] |= XCB_EVENT_MASK_KEY_RELEASE;
+
+	xcb_create_window(dpy, XCB_COPY_FROM_PARENT, toolbox.win,
+			  rootscr->root, 0, 0, toolbox.size, toolbox.size, 0,
+			  XCB_WINDOW_CLASS_INPUT_OUTPUT, rootscr->root_visual,
+			  mask, val);
+
+	border_color(toolbox.win, get_color(TOOLBOX_BG));
+	border_width(toolbox.win, BORDER_WIDTH);
+
+	mask = XCB_GC_FOREGROUND | XCB_GC_BACKGROUND;
+	val[0] = val[1] = get_color(TOOLBOX_FG);
+	toolbox.gc = xcb_generate_id(dpy);
+	xcb_create_gc(dpy, toolbox.gc, toolbox.win, mask, val);
+}
+
+static void show_toolbox(struct client *cli)
+{
 	const char *str;
 	uint8_t len;
 
-	if (!cli || (cli && cli->flags & (CLI_FLG_POPUP | CLI_FLG_EXCLUSIVE)))
-		return;
-
-	if (!find_toolbox(cli)) {
-		hide_toolbox();
+	if (!cli || (cli && cli->flags & (CLI_FLG_POPUP | CLI_FLG_EXCLUSIVE))) {
 		return;
 	}
 
-	raise_window(toolbox.win);
-	mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
-	val[0] = toolbox.x;
-	val[1] = toolbox.y;
-	xcb_configure_window(dpy, toolbox.win, mask, val);
-	xcb_map_window_checked(dpy, toolbox.win);
+	destroy_toolbox();
 
-	if (motion_cli && (motion_cli->flags & CLI_FLG_MOVE)) {
+	if (!find_toolbox(cli)) {
+		return;
+	}
+
+	create_toolbox();
+	xcb_reparent_window(dpy, toolbox.win, cli->win, toolbox.x, toolbox.y);
+
+	if (motion) {
 		str = BTN_MOVE;
 		len = slen(BTN_MOVE);
 	} else if (curscr->tag->anchor == cli) {
@@ -2060,68 +2135,18 @@ static void show_toolbox(struct client *cli)
 		len = slen(BTN_TOOLS);
 	}
 
-	draw_toolbox(str, len);
 	toolbox.cli = cli;
-	toolbox.visible = 1;
-}
 
-static void toolbar_ungrab_input(void)
-{
-	xcb_ungrab_pointer(dpy, XCB_CURRENT_TIME);
-	xcb_ungrab_key(dpy, toolbar.kprev, rootscr->root, 0);
-	xcb_ungrab_key(dpy, toolbar.knext, rootscr->root, 0);
-	xcb_ungrab_key(dpy, toolbar.kenter, rootscr->root, 0);
-	xcb_ungrab_key(dpy, toolbar.kclose, rootscr->root, 0);
-}
-
-static void disable_events(xcb_window_t win)
-{
-	uint32_t val = 0;
-	xcb_change_window_attributes_checked(dpy, win, XCB_CW_EVENT_MASK, &val);
+	raise_window(toolbox.win);
+	xcb_map_window(dpy, toolbox.win);
+	draw_toolbox(str, len); /* should be called after mapping */
 	xcb_flush(dpy);
-}
-
-static void hide_toolbar(void)
-{
-	toolbar_ungrab_input();
-
-	if (toolbar.panel.win == XCB_WINDOW_NONE)
-		return;
-
-	disable_events(toolbar.panel.win);
-	xcb_flush(dpy);
-	xcb_free_gc(dpy, toolbar.panel.gc);
-	xcb_destroy_window_checked(dpy, toolbar.panel.win);
-
-	if (toolbar.cli) {
-		struct arg arg = { .cli = toolbar.cli, .kmap = NULL, };
-		toolbar.cli = NULL;
-		raise_client(&arg);
-		center_pointer(arg.cli);
-		show_toolbox(arg.cli);
-	}
-
-	xcb_flush(dpy);
-
-	focused_item = NULL;
-	toolbar.cli = NULL;
-	toolbar.scr = NULL;
-	toolbar.panel.win = XCB_WINDOW_NONE;
-
-	dd("destroyed toolbar win %#x\n", toolbar.panel.win);
 }
 
 static void focus_root(void)
 {
-	toolbox.cli = NULL;
-	hide_toolbox();
-
-	toolbar.cli = NULL;
-	hide_toolbar();
-
 	print_title(curscr, XCB_WINDOW_NONE);
-	xcb_set_input_focus_checked(dpy, XCB_NONE, rootscr->root,
-				    XCB_CURRENT_TIME);
+	xcb_set_input_focus(dpy, XCB_NONE, rootscr->root, XCB_CURRENT_TIME);
 }
 
 static void focus_any(pid_t pid)
@@ -2152,7 +2177,7 @@ static void focus_any(pid_t pid)
 			ww("invisible front win %#x\n", arg.cli->win);
 			arg.cli = NULL;
 		} else {
-			ii("front win %#x\n", arg.cli->win);
+			dd("front win %#x\n", arg.cli->win);
 			raise_client(&arg);
 			center_pointer(arg.cli);
 			return;
@@ -2162,117 +2187,6 @@ static void focus_any(pid_t pid)
 	focus_root();
 	warp_pointer(rootscr->root, curscr->x + curscr->w / 2,
 		     curscr->top + curscr->h / 2);
-}
-
-static void draw_hintbox(uint16_t x, uint16_t y, uint16_t w, uint16_t h)
-{
-	struct area area;
-
-	area.color = get_color(ALERT_BG);
-	area.rect.x = x + 1;
-	area.rect.y = y + 1;
-	area.rect.width = w - 2;
-	area.rect.height = h - 2;
-	clear_area(toolbox.win, toolbox.gc, &area);
-}
-
-static uint8_t hintbox_pos_;
-
-static void show_hintbox(uint8_t pos)
-{
-	uint32_t val[2];
-	uint16_t x, y, w, h;
-
-	if (pos == WIN_POS_TOP_LEFT) {
-		val[0] = curscr->x;
-		val[1] = curscr->top;
-		x = y = 0;
-		w = h = toolbox.size / 2;
-	} else if (pos == WIN_POS_BOTTOM_LEFT) {
-		val[0] = curscr->x + BORDER_WIDTH;
-		val[1] = curscr->top + curscr->h - toolbox.size - 2 * BORDER_WIDTH;
-		x = 0;
-		y = w = h = toolbox.size / 2;
-	} else if (pos == WIN_POS_TOP_RIGHT) {
-		val[0] = curscr->x + curscr->w - toolbox.size;
-		val[1] = curscr->top;
-		x = w = h = toolbox.size / 2;
-		y = 0;
-	} else if (pos == WIN_POS_BOTTOM_RIGHT) {
-		val[0] = curscr->x + curscr->w - toolbox.size - BORDER_WIDTH;
-		val[1] = curscr->top + curscr->h - toolbox.size - 2 * BORDER_WIDTH;
-		x = y = w = h = toolbox.size / 2;
-	} else if (pos == WIN_POS_TOP_FILL) {
-		val[0] = curscr->x + curscr->w / 2 - toolbox.size / 2;
-		val[1] = curscr->top;
-		x = y = 0;
-		w = toolbox.size;
-		h = toolbox.size / 2;
-	} else if (pos == WIN_POS_BOTTOM_FILL) {
-		val[0] = curscr->x + curscr->w / 2 - toolbox.size / 2;
-		val[1] = curscr->top + curscr->h - toolbox.size;
-		x = 0;
-		y = h = toolbox.size / 2;
-		w = toolbox.size;
-	} else if (pos == WIN_POS_LEFT_FILL) {
-		val[0] = curscr->x;
-		val[1] = curscr->top + curscr->h / 2 - toolbox.size / 2;
-		x = y = 0;
-		w = toolbox.size / 2;
-		h = toolbox.size;
-	} else if (pos == WIN_POS_RIGHT_FILL) {
-		val[0] = curscr->x + curscr->w - toolbox.size;
-		val[1] = curscr->top + curscr->h / 2 - toolbox.size / 2;
-		x = w = toolbox.size / 2;
-		y = 0;
-		h = toolbox.size;
-	} else {
-		hintbox_pos_ = 0;
-		return;
-	}
-
-	if (hintbox_pos_ != pos) {
-		uint32_t mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
-		xcb_configure_window(dpy, toolbox.win, mask, val);
-		xcb_map_window_checked(dpy, toolbox.win);
-		draw_hintbox(x, y, w, h);
-	}
-
-	raise_window(toolbox.win);
-	hintbox_pos_ = pos;
-	toolbox.cli = NULL;
-	toolbox.visible = 1;
-}
-
-static void init_toolbox(void)
-{
-	uint32_t val[2];
-	uint32_t mask;
-
-	if (toolbox.win != XCB_WINDOW_NONE)
-		return;
-
-	toolbox.size = panel_height;
-	toolbox.win = xcb_generate_id(dpy);
-	mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
-	val[0] = get_color(NORMAL_BG);
-	val[1] = XCB_EVENT_MASK_BUTTON_PRESS;
-	val[1] |= XCB_EVENT_MASK_BUTTON_RELEASE;
-	val[1] |= XCB_EVENT_MASK_LEAVE_WINDOW;
-
-	xcb_create_window(dpy, XCB_COPY_FROM_PARENT, toolbox.win,
-			  rootscr->root, 0, 0, toolbox.size, toolbox.size, 0,
-			  XCB_WINDOW_CLASS_INPUT_OUTPUT, rootscr->root_visual,
-			  mask, val);
-
-	border_color(toolbox.win, get_color(NOTICE_BG));
-	border_width(toolbox.win, BORDER_WIDTH);
-	xcb_flush(dpy);
-	mask = XCB_GC_FOREGROUND | XCB_GC_BACKGROUND;
-	val[0] = val[1] = get_color(NORMAL_BG);
-	toolbox.gc = xcb_generate_id(dpy);
-	xcb_create_gc(dpy, toolbox.gc, toolbox.win, mask, val);
-	xcb_flush(dpy);
 }
 
 static void close_client(struct client **ptr)
@@ -2287,67 +2201,16 @@ static void close_client(struct client **ptr)
 	free_client(ptr);
 }
 
-static void reset_toolbar_item(struct toolbar_item *item, uint16_t w)
-{
-	uint16_t h;
-
-	item->flags = 0;
-
-	if (item->str == (const char *) BTN_FLAG && curscr->tag->anchor)
-		item->flags = ITEM_FLG_LOCKED;
-
-	item->x = w;
-	set_text_str(toolbar.panel.text, item->str, item->len);
-	get_text_size(toolbar.panel.text, &item->w, &h);
-}
-
-static void reset_toolbar(void)
-{
-	struct toolbar_item *ptr = toolbar_items;
-	struct toolbar_item *end = toolbar_items + ARRAY_SIZE(toolbar_items);
-	int32_t w;
-	uint8_t reverse;
-
-	if (toolbox.gravity == TOP_LEFT || toolbox.gravity == BOTTOM_LEFT) {
-		reverse = 1;
-		w =  ARRAY_SIZE(toolbar_items) * panel_height - panel_height;
-	} else {
-		reverse = 0;
-		w = 1;
-	}
-
-	while (ptr < end) {
-		reset_toolbar_item(ptr, w);
-		reverse ? (w -= panel_height) : (w += panel_height);
-		ptr++;
-	}
-}
-
-static void toolbar_grab_input(void)
-{
-	xcb_grab_pointer(dpy, 1, rootscr->root,
-			 XCB_EVENT_MASK_BUTTON_MOTION |
-			 XCB_EVENT_MASK_BUTTON_PRESS |
-			 XCB_EVENT_MASK_BUTTON_RELEASE,
-			 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC,
-			 toolbar.panel.win, XCB_NONE, XCB_CURRENT_TIME);
-
-	xcb_grab_key(dpy, 0, rootscr->root, 0, toolbar.kprev,
-		     XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-	xcb_grab_key(dpy, 0, rootscr->root, 0, toolbar.knext,
-		     XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-	xcb_grab_key(dpy, 0, rootscr->root, 0, toolbar.kenter,
-		     XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-	xcb_grab_key(dpy, 0, rootscr->root, 0, toolbar.kclose,
-		     XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
-}
-
 static void close_window(xcb_window_t win)
 {
 	uint8_t i;
 	struct timespec ts = { 0, 10000000 };
 	struct client *cli;
 	xcb_client_message_event_t e = { 0 };
+
+	if (win == XCB_WINDOW_NONE) {
+		return;
+	}
 
 	/* try to close gracefully */
 
@@ -2358,8 +2221,7 @@ static void close_window(xcb_window_t win)
 	e.data.data32[0] = a_delete_win;
 	e.data.data32[1] = XCB_CURRENT_TIME;
 
-	xcb_send_event_checked(dpy, 0, win, XCB_EVENT_MASK_NO_EVENT,
-			       (const char *) &e);
+	xcb_send_event(dpy, 0, win, XCB_EVENT_MASK_NO_EVENT, (const char *) &e);
 	xcb_flush(dpy);
 
 	if (!(cli = win2cli(win)))
@@ -2385,9 +2247,6 @@ static void close_window(xcb_window_t win)
 	}
 
 	if (!cli) { /* client closed */
-		hide_toolbox();
-		toolbar.cli = NULL;
-		hide_toolbar();
 		focus_any(0);
 	}
 
@@ -2412,111 +2271,6 @@ static struct screen *cli2scr(struct client *cli)
 	}
 	return NULL;
 #endif
-}
-
-static void draw_toolbar_text(struct toolbar_item *item, uint8_t flag)
-{
-	struct area area;
-	struct xcb xcb;
-	uint32_t fg;
-	uint16_t item_w;
-	uint16_t xx;
-
-	if (item->flags & flag)
-		return;
-
-	if (flag == ITEM_FLG_ALERT) {
-		fg = get_color(ALERT_FG);
-		area.color = get_color(ALERT_BG);
-		item->flags &= ~(ITEM_FLG_ACTIVE | ITEM_FLG_NORMAL);
-		item->flags &= ~(ITEM_FLG_FOCUSED | ITEM_FLG_ALERT);
-	} else if (flag == ITEM_FLG_FOCUSED || flag == ITEM_FLG_LOCKED) {
-		fg = get_color(NOTICE_FG);
-		area.color = get_color(NOTICE_BG);
-		item->flags &= ~(ITEM_FLG_ACTIVE | ITEM_FLG_NORMAL);
-		item->flags &= ~ITEM_FLG_ALERT;
-	} else {
-		fg = get_color(NORMAL_FG);
-		area.color = get_color(NORMAL_BG);
-		item->flags &= ~(ITEM_FLG_FOCUSED | ITEM_FLG_ACTIVE);
-		item->flags &= ~ITEM_FLG_ALERT;
-	}
-
-	if (item->str == (const char *) BTN_CLOSE)
-		fg = get_color(ALERT_FG);
-
-	item->flags |= flag;
-	item_w = panel_height - ITEM_V_MARGIN;
-
-	if (item->w % 2)
-		item_w = item->w;
-	else
-		item_w = item->w + 1; /* text is more "centered" this way */
-
-	xx = (panel_height - item_w) / 2;
-
-	area.rect.x = item->x;
-	area.rect.y = 1;
-	area.rect.width = toolbox.size - ITEM_V_MARGIN;
-	area.rect.height = toolbox.size - ITEM_V_MARGIN;
-	clear_area(toolbar.panel.win, toolbar.panel.gc, &area);
-
-	set_text_str(toolbar.panel.text, item->str, item->len);
-	set_text_color(toolbar.panel.text, fg, area.color);
-	set_text_pos(toolbar.panel.text, item->x + xx, icon_text_y);
-
-	xcb.dpy = dpy;
-	xcb.win = toolbar.panel.win;
-	xcb.gc = toolbar.panel.gc;
-
-	draw_text_xcb(&xcb, toolbar.panel.text);
-}
-
-static void focus_toolbar_item(struct toolbar_item *item, int16_t x)
-{
-	uint8_t flg;
-	uint16_t xx = item->x + panel_height - ITEM_V_MARGIN - 1;
-
-	if (x < item->x || x > xx) { /* out of focus */
-		if (item->flags & ITEM_FLG_LOCKED &&
-		 curscr->tag->anchor == toolbar.cli) {
-			item->flags &= ~ITEM_FLG_LOCKED; /* toggle lock */
-			flg = ITEM_FLG_LOCKED;
-		} else {
-			flg = ITEM_FLG_NORMAL;
-		}
-	} else { /* in focus */
-		flg = ITEM_FLG_FOCUSED;
-		focused_item = item;
-	}
-
-	draw_toolbar_text(item, flg);
-}
-
-static void focus_toolbar_items(int16_t x, int16_t y)
-{
-	struct toolbar_item *ptr = toolbar_items;
-	struct toolbar_item *end = toolbar_items + ARRAY_SIZE(toolbar_items);
-
-	focused_item = NULL;
-
-	if (y > panel_height) /* out of range */
-		return;
-
-	while (ptr < end) {
-		focus_toolbar_item(ptr, x);
-		ptr++;
-	}
-}
-
-static void draw_toolbar(void)
-{
-	struct toolbar_item *ptr;
-	ptr = &toolbar_items[ARRAY_SIZE(toolbar_items) - 1];
-
-	warp_pointer(toolbar.panel.win, ptr->x, panel_height / 2);
-	focus_toolbar_items(ptr->x, 0);
-	xcb_flush(dpy);
 }
 
 static void *task(void *arg)
@@ -2577,15 +2331,46 @@ static void autostart(void)
 	run(cmd);
 }
 
-static void show_menu(void)
+static void update_current_window_var(xcb_window_t win)
 {
-	uint16_t len = homelen + sizeof("/panel/menu");
+	char val[sizeof("4294967295")];
+
+	snprintf(val, sizeof(val), "%u", win);
+	setvar("current-window", val);
+}
+
+static void show_window_menu(struct arg *arg)
+{
+	uint16_t len;
+	char *cmd;
+
+	if (arg->cli == NULL || arg->cli->win == XCB_WINDOW_NONE) {
+		return;
+	}
+
+	update_current_window_var(arg->cli->win);
+
+	raise_window(arg->cli->win);
+	focus_client(arg->cli);
+
+	len = homelen + sizeof("/panel/window-menu");
+	if (!(cmd = calloc(1, len))) {
+		return;
+	}
+
+	snprintf(cmd, len, "%s/panel/window-menu &", homedir);
+	run(cmd);
+}
+
+static void show_main_menu(void)
+{
+	uint16_t len = homelen + sizeof("/panel/main-menu");
 	char *cmd;
 
 	if (!(cmd = calloc(1, len)))
 		return;
 
-	snprintf(cmd, len, "%s/panel/menu &", homedir);
+	snprintf(cmd, len, "%s/panel/main-menu &", homedir);
 	run(cmd);
 }
 
@@ -2610,6 +2395,34 @@ static void clean(void)
 	xcb_generic_error_t *error__ = xcb_request_check(dpy, cookie);\
         if (error__)\
 		ee("%s, err=%d\n", #func, error__->error_code);\
+}
+
+static xcb_atom_t make_atom(const char *name)
+{
+	xcb_atom_t a;
+	xcb_intern_atom_cookie_t c = xcb_intern_atom(dpy, 0, strlen(name), name);
+	xcb_generic_error_t *e = NULL;
+	xcb_intern_atom_reply_t *r = xcb_intern_atom_reply(dpy, c, &e);
+
+	if (e != NULL) {
+		ee("Failed to create atom '%s', error %u\n", name,
+			e->error_code);
+		free(e);
+
+		if (r != NULL) {
+			free(r);
+		}
+
+		return XCB_ATOM_NONE;
+	}
+
+	if (r == NULL) {
+		return XCB_ATOM_NONE;
+	}
+
+	a = r->atom;
+	free(r);
+	return a;
 }
 
 static xcb_atom_t get_atom_by_name(const char *str, strlen_t len)
@@ -2735,74 +2548,45 @@ static uint8_t tray_window(xcb_window_t win)
 }
 #endif
 
-static uint8_t dock_left(char *path, uint8_t offs,
-			 const char *name, uint8_t len,
-			 uint8_t scrid)
+static bool check_gravity(uint8_t scr, const char *name, const char *gravity)
 {
+	const char *home = getenv("FWM_HOME");
+	char path[PATH_MAX];
 	struct stat st = {0};
-	char *file;
 
-	if (MAX_PATH - offs - sizeof("left-gravity/") < len) {
-		ww("path exceeds maximum length %u\n", MAX_PATH);
-		return 0;
-	}
+	snprintf(path, sizeof(path), "%s/screens/%u/dock/%s/%s", home, scr,
+		gravity, name);
 
-	file = &path[offs];
-	*file = '\0';
-	file = strcat(file, "left-gravity/");
-	strncat(file, name, len);
 	return (stat(path, &st) == 0 && S_ISREG(st.st_mode));
 }
 
-static uint8_t dock_default(char *path, uint8_t offs,
-			    const char *name, uint8_t len,
-			    uint8_t scrid)
+static uint32_t dock_gravity(uint8_t scr, const char *name, uint8_t len)
 {
-	struct stat st = {0};
-	char *file;
-
-	if (MAX_PATH - offs - 1 < len) {
-		ww("path exceeds maximum length %u\n", MAX_PATH);
-		return 0;
+	char *buf = NULL;
+	if (name[len] != '\0') {
+		buf = calloc(1, len + 1);
+		strncpy(buf, name, len);
+		name = buf;
 	}
 
-	file = &path[offs];
-	*file = '\0';
-	strncat(file, name, len);
-	return (stat(path, &st) == 0 && S_ISREG(st.st_mode));
-}
-
-static uint32_t dock_gravity(char *path, const char *name, uint8_t len,
-			    uint8_t scrid)
-{
-	char link[MAX_PATH] = {0};
-	uint8_t n;
-
-	n = snprintf(path, MAX_PATH, "%s/screens/%u/dock/", homedir, scrid);
-	chdir(path);
-
-	if (readlink("left-anchor", link, sizeof(link) - 1) > 0) {
-		if (strncmp(link, name, len) == 0)
-			return (CLI_FLG_LANCHOR | CLI_FLG_DOCK);
-	}
-
-	if (readlink("right-anchor", link, sizeof(link) - 1) > 0) {
-		if (strncmp(link, name, len) == 0)
-			return (CLI_FLG_RANCHOR | CLI_FLG_DOCK);
-	}
-
-	if (dock_left(path, n, name, len, scrid))
+	if (check_gravity(scr, name, "left-anchor")) {
+		ii("'%s' is left-anchor\n", name);
+		return (CLI_FLG_LANCHOR | CLI_FLG_DOCK);
+	} else if (check_gravity(scr, name, "right-anchor")) {
+		ii("'%s' is rigth-anchor\n", name);
+		return (CLI_FLG_RANCHOR | CLI_FLG_DOCK);
+	} else if (check_gravity(scr, name, "left-gravity")) {
+		ii("'%s' is left-gravity\n", name);
 		return (CLI_FLG_LDOCK | CLI_FLG_DOCK);
-	else if (dock_default(path, n, name, len, scrid))
-		return CLI_FLG_DOCK;
+	}
 
+	free(buf);
 	return 0;
 }
 
 static uint32_t dock_window(char *path, const char *name, uint8_t len)
 {
 	struct list_head *cur;
-	const char *userhome = getenv("HOME");
 
 	if (!name[0] || !len)
 		return 0;
@@ -2811,19 +2595,11 @@ static uint32_t dock_window(char *path, const char *name, uint8_t len)
 		uint32_t flags;
 		struct screen *scr = list2screen(cur);
 
-		if ((flags = dock_gravity(path, name, len, scr->id))) {
-			if (userhome)
-				chdir(userhome);
-
-			dockscr = scr;
+		if ((flags = dock_gravity(scr->id, name, len))) {
 			return flags;
 		}
 	}
 
-	if (userhome)
-		chdir(userhome);
-
-	dockscr = NULL;
 	return 0;
 }
 
@@ -2907,8 +2683,9 @@ static int panel_window(xcb_window_t win)
 
 	list_walk(cur, &screens) {
 		struct screen *scr = list2screen(cur);
-		if (scr->panel.win == win)
+		if (scr->panel.win == win) {
 			return 1;
+		}
 	}
 	return 0;
 }
@@ -2916,88 +2693,8 @@ static int panel_window(xcb_window_t win)
 static void window_state(xcb_window_t win, uint8_t state)
 {
 	uint32_t data[] = { state, XCB_NONE };
-	xcb_change_property_checked(dpy, XCB_PROP_MODE_REPLACE, win,
-				    a_state, a_state, 32, 2, data);
-}
-
-static void setup_toolbar(struct client *cli)
-{
-	uint16_t w = ARRAY_SIZE(toolbar_items) * toolbox.size;
-	uint32_t val[2], mask;
-
-	reset_toolbar();
-
-	toolbar.cli = cli;
-	toolbar.scr = curscr;
-
-	if (toolbox.gravity == TOP_LEFT || toolbox.gravity == BOTTOM_LEFT)
-		toolbar.x = toolbox.x + toolbox.size + TOOLBOX_OFFSET - 1;
-	else
-		toolbar.x = toolbox.x - w - BORDER_WIDTH * 2;
-
-	toolbar.y = toolbox.y;
-
-	toolbar.w = w;
-	toolbar.h = toolbox.size;
-	toolbar.panel.win = xcb_generate_id(dpy);
-
-	mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;
-	val[0] = get_color(NORMAL_BG);
-	val[1] = XCB_EVENT_MASK_VISIBILITY_CHANGE;
-	val[1] |= XCB_EVENT_MASK_PROPERTY_CHANGE;
-	val[1] |= XCB_EVENT_MASK_STRUCTURE_NOTIFY;
-	val[1] |= XCB_EVENT_MASK_ENTER_WINDOW;
-	val[1] |= XCB_EVENT_MASK_LEAVE_WINDOW;
-	val[1] |= XCB_EVENT_MASK_BUTTON_PRESS;
-	val[1] |= XCB_EVENT_MASK_KEY_PRESS;
-	val[1] |= XCB_EVENT_MASK_POINTER_MOTION;
-
-	border_color(toolbar.cli->win, get_color(NOTICE_BG));
-	xcb_create_window(dpy, XCB_COPY_FROM_PARENT, toolbar.panel.win,
-			  rootscr->root,
-			  0, 0, toolbar.w, toolbar.h,
-			  0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
-			  rootscr->root_visual, mask, val);
-	border_color(toolbar.panel.win, get_color(NOTICE_BG));
-	border_width(toolbar.panel.win, BORDER_WIDTH);
-	xcb_flush(dpy);
-
-	toolbar.panel.gc = xcb_generate_id(dpy);
-	mask = XCB_GC_FOREGROUND | XCB_GC_BACKGROUND;
-	val[0] = val[1] = get_color(NORMAL_BG);
-        xcb_create_gc(dpy, toolbar.panel.gc, toolbar.panel.win, mask, val);
-
-	ii("toolbar %#x geo %ux%u+%d+%d target %#x\n", toolbar.panel.win,
-	   toolbar.w, toolbar.h, toolbar.x, toolbar.y,
-	   toolbar.cli->win);
-}
-
-static void show_toolbar(struct arg *arg)
-{
-	uint32_t val[4];
-	uint32_t mask;
-
-	if (!arg->cli)
-		return;
-
-	setup_toolbar(arg->cli);
-
-	mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
-	mask |= XCB_CONFIG_WINDOW_WIDTH | XCB_CONFIG_WINDOW_HEIGHT;
-	val[0] = toolbar.x;
-	val[1] = toolbar.y;
-	val[2] = toolbar.w;
-	val[3] = toolbar.h;
-	xcb_configure_window(dpy, toolbar.panel.win, mask, val);
-
-	ii("toolbar %#x on scr %d, tag %s\n", toolbar.panel.win,
-	   toolbar.scr->id, toolbar.scr->tag->name);
-	xcb_map_window_checked(dpy, toolbar.panel.win);
-	draw_toolbar();
-	raise_window(toolbar.panel.win);
-	focus_window(toolbar.panel.win);
-	toolbar_grab_input();
-	xcb_flush(dpy);
+	xcb_change_property(dpy, XCB_PROP_MODE_REPLACE, win, a_state, a_state,
+		32, 2, data);
 }
 
 static struct client *prev_client(struct client *cli)
@@ -3006,8 +2703,9 @@ static struct client *prev_client(struct client *cli)
 
 	list_back(cur, &cli->head) {
 		cli = list2cli(cur);
-		if (window_status(cli->win) == WIN_STATUS_VISIBLE)
+		if (window_status(cli->win) == WIN_STATUS_VISIBLE) {
 			return cli;
+		}
 	}
 
 	return NULL;
@@ -3038,9 +2736,6 @@ static struct client *next_client(struct client *cli)
 static struct client *switch_window(struct screen *scr, enum dir dir)
 {
 	struct arg arg;
-
-	hide_toolbox();
-	hide_toolbar();
 
 	if ((arg.cli = pointer2cli())) {
 		tt("scr %u tag '%s' prev cli %p, win %#x (pointer)\n",
@@ -3077,8 +2772,9 @@ static struct client *switch_window(struct screen *scr, enum dir dir)
 	arg.kmap = NULL;
 	raise_client(&arg);
 
-	if (!(scr->flags & SCR_FLG_SWITCH_WINDOW_NOWARP))
+	if (!(scr->flags & SCR_FLG_SWITCH_WINDOW_NOWARP)) {
 		center_pointer(arg.cli);
+	}
 
 	scr->flags &= ~SCR_FLG_SWITCH_WINDOW_NOWARP;
 	xcb_flush(dpy);
@@ -3146,12 +2842,16 @@ static void make_grid(struct arg *arg)
 	list_walk(cur, &tag->clients) {
 		struct client *cli = list2cli(cur);
 
-		if (tag->anchor == cli)
+		if (tag->anchor == cli) {
 			continue;
-		else if (cli->flags & CLI_FLG_POPUP)
+		} else if (cli->flags & CLI_FLG_POPUP) {
 			continue;
-		else if (window_status(cli->win) == WIN_STATUS_VISIBLE)
+		} else if ((cli->flags & CLI_FLG_FULLSCREEN)
+			|| cli->pos == WIN_POS_FILL) {
+			continue;
+		} else if (window_status(cli->win) == WIN_STATUS_VISIBLE) {
 			n++;
+		}
 	}
 
 	if (n == 0) {
@@ -3202,6 +2902,11 @@ static void make_grid(struct arg *arg)
 		uint16_t ww;
 		struct client *cli = list2cli(cur);
 
+		if ((cli->flags & CLI_FLG_FULLSCREEN)
+			|| cli->pos == WIN_POS_FILL) {
+			continue;
+		}
+
 		if (ts) { /* equalize timestamps so toolbox will not be hidden */
 			cli->ts = ts;
 		} else {
@@ -3209,12 +2914,15 @@ static void make_grid(struct arg *arg)
 			ts = cli->ts;
 		}
 
-		if (tag->anchor == cli)
+		if (tag->anchor == cli) {
 			continue;
-		else if (cli->flags & CLI_FLG_POPUP)
+		} else if (cli->flags & CLI_FLG_POPUP) {
 			continue;
-		if (window_status(cli->win) != WIN_STATUS_VISIBLE)
+		}
+
+		if (window_status(cli->win) != WIN_STATUS_VISIBLE) {
 			continue;
+		}
 
 		xx = tag->space.x + x;
 		ww = (tag->space.x + tag->space.w) - (xx + cw);
@@ -3248,22 +2956,20 @@ static void make_grid(struct arg *arg)
 
 static void flag_window(struct arg *arg)
 {
-	struct toolbar_item *cur;
-	struct toolbar_item *end;
-
-	if (curscr->tag->anchor)
+	if (curscr->tag->anchor != NULL) {
 		border_color(curscr->tag->anchor->win, get_color(ACTIVE_BG));
+	}
 
-	if (arg->cli == curscr->tag->anchor) {
+	if (arg->cli != NULL && arg->cli == curscr->tag->anchor) {
 		curscr->tag->anchor = NULL;
 		curscr->tag->space.x = curscr->x;
 		curscr->tag->space.y = curscr->top;
 		curscr->tag->space.w = curscr->w;
 		curscr->tag->space.h = curscr->h;
-	} else if ((curscr->tag->anchor = pointer2cli())) {
+	} else if ((curscr->tag->anchor = pointer2cli()) != NULL) {
 		curscr->tag->anchor->div = POS_DIV_MAX - 1;
 
-		if ((arg->cli = curscr->tag->anchor)) {
+		if (arg->cli == curscr->tag->anchor) {
 			switch (arg->cli->pos) {
 			case WIN_POS_LEFT_FILL:
 			case WIN_POS_RIGHT_FILL:
@@ -3279,32 +2985,12 @@ static void flag_window(struct arg *arg)
 
 		last_winpos = arg->cli->pos; /* to avoid div reset */
 		arg->kmap = NULL;
+		arg->scr = curscr;
 		place_window(arg);
 	}
 
 	xcb_flush(dpy);
 	show_toolbox(arg->cli);
-
-	if (!toolbar.cli)
-		return;
-
-	cur = toolbar_items;
-	end = toolbar_items + ARRAY_SIZE(toolbar_items);
-
-	while (cur < end) {
-		if (cur->str == (const char *) BTN_FLAG) {
-			uint8_t flg;
-
-			if (curscr->tag->anchor)
-				flg = ITEM_FLG_LOCKED;
-			else
-				flg = ITEM_FLG_NORMAL;
-
-			draw_toolbar_text(cur, flg);
-			break;
-		}
-		cur++;
-	}
 }
 
 static void window_halfh(uint16_t *w, uint16_t *h, float div)
@@ -3331,13 +3017,11 @@ static void window_halfwh(uint16_t *w, uint16_t *h, uint8_t div)
 		(*h)++;
 }
 
-static void update_flagged_window(struct arg *arg, int16_t x, int16_t y,
- uint16_t w, uint16_t h, enum winpos pos)
+static void update_client_geometry(struct arg *arg, int16_t x, int16_t y,
+	uint16_t w, uint16_t h, enum winpos pos)
 {
 	raise_client(arg);
-
 	client_moveresize(arg->cli, x, y, w, h);
-	move_toolbox(arg->cli);
 
 	if (curscr->tag->anchor == arg->cli) {
 		recalc_space(curscr, pos);
@@ -3345,14 +3029,15 @@ static void update_flagged_window(struct arg *arg, int16_t x, int16_t y,
 		make_grid(arg);
 	}
 
-	if (arg->cli != toolbar.cli)
-		center_pointer(arg->cli);
+	center_pointer(arg->cli);
 
-	if (arg->cli->div == POS_DIV_MAX || arg->cli->div <= GROW_STEP_GLOW)
+	if (arg->cli->div == POS_DIV_MAX || arg->cli->div <= GROW_STEP_GLOW) {
 		border_color(arg->cli->win, get_color(ALERT_BG));
+	}
 
-	if (!(arg->cli->flags & CLI_FLG_CENTER))
+	if (!(arg->cli->flags & CLI_FLG_CENTER)) {
 		arg->cli->inc = 0;
+	}
 
 	store_client(arg->cli, 0);
 	xcb_flush(dpy);
@@ -3363,8 +3048,8 @@ static void grow_window(struct arg *arg)
 	int16_t x, y;
 	uint16_t w, h;
 
-	if ((arg->cli->flags & CLI_FLG_CENTER) ||
-	 (arg->cli->flags & CLI_FLG_FULLSCREEN)) {
+	if ((arg->cli->flags & CLI_FLG_CENTER)
+		|| (arg->cli->flags & CLI_FLG_FULLSCREEN)) {
 		return; /* ignore */
 	}
 
@@ -3414,7 +3099,7 @@ static void grow_window(struct arg *arg)
 		return;
 	}
 
-	update_flagged_window(arg, x, y, w, h, last_winpos);
+	update_client_geometry(arg, x, y, w, h, last_winpos);
 }
 
 static void place_window(struct arg *arg)
@@ -3422,45 +3107,50 @@ static void place_window(struct arg *arg)
 	int16_t x, y;
 	uint16_t w, h;
 	enum winpos pos;
+	uint8_t border;
+	struct screen *scr = arg->scr;
+	struct client *cli = arg->cli;
 
-	if (!arg->cli && curscr->tag->anchor)
+	if (cli == NULL && scr->tag->anchor != NULL) {
 		arg->cli = curscr->tag->anchor;
-	else if (!arg->cli && !(arg->cli = pointer2cli()))
-		return;
+	}
 
-	if (arg->kmap)
+	if (arg->kmap != NULL) {
 		pos = (enum winpos) arg->kmap->arg;
-	else
+	} else {
 		pos = (enum winpos) arg->cli->pos;
+	}
 
-	tt("scr %d, win %#x, where %d, div %d\n", curscr->id, arg->cli->win,
-	   pos, arg->cli->div);
+	tt("scr %d, win %#x, where %d, div %f\n", scr->id, arg->cli->win, pos,
+		arg->cli->div);
 
 	arg->cli->flags &= ~CLI_FLG_CENTER;
 	arg->cli->flags &= ~CLI_FLG_FULLSCREEN;
 
+	border = BORDER_WIDTH;
 	switch (pos) {
 	case WIN_POS_FILL:
 		tt("WIN_POS_FILL\n");
 		arg->cli->flags |= CLI_FLG_FULLSCREEN;
-		x = curscr->x;
-		if (curscr->panel.win == XCB_NONE) {
-			y = curscr->y;
-			w = curscr->w;
-			h = curscr->h;
-			border_width(arg->cli->win, 0);
+		set_window_flags(arg->cli->win, arg->cli->flags);
+		x = scr->x;
+		if (scr->panel.win == XCB_NONE) {
+			y = scr->y;
+			w = scr->w;
+			h = scr->h;
+			border = 0;
 		} else {
-			y = curscr->top;
-			w = curscr->w - 2 * BORDER_WIDTH;
-			h = curscr->h - 2 * BORDER_WIDTH;
+			y = scr->top;
+			w = scr->w - 2 * BORDER_WIDTH;
+			h = scr->h - 2 * BORDER_WIDTH;
 		}
-		curscr->tag->anchor = NULL;
+		scr->tag->anchor = NULL;
 		break;
 	case WIN_POS_CENTER:
-		curscr->tag->anchor = NULL;
+		scr->tag->anchor = NULL;
 		arg->cli->flags |= CLI_FLG_CENTER;
-		x = curscr->x + curscr->w / 2 - curscr->w / 4;
-		y = curscr->top + curscr->h / 2 - curscr->h / 4;
+		x = scr->x + scr->w / 2 - scr->w / 4;
+		y = scr->top + scr->h / 2 - scr->h / 4;
 		window_halfwh(&w, &h, 2);
 		x -= arg->cli->inc;
 		y -= arg->cli->inc;
@@ -3479,8 +3169,8 @@ static void place_window(struct arg *arg)
 		if (last_winpos != pos || ++arg->cli->div > POS_DIV_MAX)
 			arg->cli->div = 2;
 
-		x = curscr->x;
-		y = curscr->top;
+		x = scr->x;
+		y = scr->top;
 		window_halfw(&w, &h, arg->cli->div);
 		break;
 	case WIN_POS_RIGHT_FILL:
@@ -3489,8 +3179,8 @@ static void place_window(struct arg *arg)
 		if (last_winpos != pos || ++arg->cli->div > POS_DIV_MAX)
 			arg->cli->div = 2;
 
-		x = curscr->x + curscr->w - curscr->w / arg->cli->div;
-		y = curscr->x;
+		x = scr->x + scr->w - scr->w / arg->cli->div;
+		y = scr->x;
 		window_halfw(&w, &h, arg->cli->div);
 		break;
 	case WIN_POS_TOP_FILL:
@@ -3499,8 +3189,8 @@ static void place_window(struct arg *arg)
 		if (last_winpos != pos || ++arg->cli->div > POS_DIV_MAX)
 			arg->cli->div = 2;
 
-		x = curscr->x;
-		y = curscr->top;
+		x = scr->x;
+		y = scr->top;
 		window_halfh(&w, &h, arg->cli->div);
 		break;
 	case WIN_POS_BOTTOM_FILL:
@@ -3509,8 +3199,8 @@ static void place_window(struct arg *arg)
 		if (last_winpos != pos || ++arg->cli->div > POS_DIV_MAX)
 			arg->cli->div = 2;
 
-		x = curscr->x;
-		y = curscr->top + curscr->h - curscr->h / arg->cli->div;
+		x = scr->x;
+		y = scr->top + scr->h - scr->h / arg->cli->div;
 		window_halfh(&w, &h, arg->cli->div);
 		break;
 	case WIN_POS_TOP_LEFT:
@@ -3519,8 +3209,8 @@ static void place_window(struct arg *arg)
 		if (last_winpos != pos || ++arg->cli->div > POS_DIV_MAX)
 			arg->cli->div = 2;
 
-		x = curscr->x;
-		y = curscr->top;
+		x = scr->x;
+		y = scr->top;
 		window_halfwh(&w, &h, arg->cli->div);
 		break;
 	case WIN_POS_TOP_RIGHT:
@@ -3530,8 +3220,8 @@ static void place_window(struct arg *arg)
 			arg->cli->div = 2;
 
 		window_halfwh(&w, &h, arg->cli->div);
-		x = curscr->x + curscr->w - w - BORDER_WIDTH * 2;
-		y = curscr->top;
+		x = scr->x + scr->w - w - BORDER_WIDTH * 2;
+		y = scr->top;
 		break;
 	case WIN_POS_BOTTOM_LEFT:
 		tt("WIN_POS_BOTTOM_LEFT\n");
@@ -3540,8 +3230,8 @@ static void place_window(struct arg *arg)
 			arg->cli->div = 2;
 
 		window_halfwh(&w, &h, arg->cli->div);
-		x = curscr->x;
-		y = curscr->top + curscr->h - h - BORDER_WIDTH * 2;
+		x = scr->x;
+		y = scr->top + scr->h - h - BORDER_WIDTH * 2;
 		break;
 	case WIN_POS_BOTTOM_RIGHT:
 		tt("WIN_POS_BOTTOM_RIGHT\n");
@@ -3550,15 +3240,16 @@ static void place_window(struct arg *arg)
 			arg->cli->div = 2;
 
 		window_halfwh(&w, &h, arg->cli->div);
-		x = curscr->x + curscr->w - w - BORDER_WIDTH * 2;
-		y = curscr->top + curscr->h - h - BORDER_WIDTH * 2;
+		x = scr->x + scr->w - w - BORDER_WIDTH * 2;
+		y = scr->top + scr->h - h - BORDER_WIDTH * 2;
 		break;
 	default:
 		return;
 	}
 
+	border_width(arg->cli->win, border);
 	last_winpos = pos;
-	update_flagged_window(arg, x, y, w, h, pos);
+	update_client_geometry(arg, x, y, w, h, pos);
 }
 
 static void next_window(unused(struct arg *arg))
@@ -3566,7 +3257,7 @@ static void next_window(unused(struct arg *arg))
 	switch_window(curscr, DIR_NEXT);
 }
 
-static void prev_window(unused(struct arg *arg))
+static void prev_window(struct arg *arg)
 {
 #if 0
 	switch_window(curscr, DIR_PREV);
@@ -3576,7 +3267,7 @@ static void prev_window(unused(struct arg *arg))
 			struct client *cli = curscr->tag->prev;
 			curscr->tag->prev = NULL;
 			raise_window(cli->win);
-			focus_window(cli->win);
+			focus_client(cli);
 			center_pointer(cli);
 			// Also make it head in the client's list.
 			list_del(&cli->head);
@@ -3602,9 +3293,10 @@ static void show_windows(struct tag *tag, uint8_t focus)
 	list_walk(cur, &tag->clients) {
 		struct client *cli = list2cli(cur);
 		window_state(cli->win, XCB_ICCCM_WM_STATE_NORMAL);
-		xcb_map_window_checked(dpy, cli->win);
-		if (!arg.cli)
+		xcb_map_window(dpy, cli->win);
+		if (!arg.cli) {
 			arg.cli = cli;
+		}
 	}
 
 	if (!focus || !arg.cli ||
@@ -3623,14 +3315,36 @@ static void hide_windows(struct tag *tag)
 	list_walk(cur, &tag->clients) {
 		struct client *cli = list2cli(cur);
 		window_state(cli->win, XCB_ICCCM_WM_STATE_ICONIC);
-		xcb_unmap_window_checked(dpy, cli->win);
+		xcb_unmap_window(dpy, cli->win);
 	}
+}
+
+static void update_current_tag_var(struct screen *scr)
+{
+	struct list_head *cur;
+	uint16_t count;
+	char val[sizeof("255 255") + TAG_NAME_MAX];
+
+	count = 0;
+	list_walk(cur, &scr->tag->clients) {
+		count++;
+	}
+
+	snprintf(val, sizeof(val), "%u %u %u %s", scr->id,
+		scr->tag->id, count, scr->tag->name);
+	setvar("current-tag", val);
 }
 
 static void focus_tag(struct screen *scr, struct tag *tag)
 {
-	hide_toolbox();
-	hide_toolbar();
+	/* save current tag window under pointer */
+	scr->tag->pointer_win = pointer2win();
+
+	if (tag == NULL) {
+		if ((tag = find_last_tag(scr)) == NULL) {
+			return;
+		}
+	}
 
 	if (scr->tag) {
 		print_tag(scr, scr->tag, ITEM_FLG_NORMAL);
@@ -3640,8 +3354,15 @@ static void focus_tag(struct screen *scr, struct tag *tag)
 	scr->tag = tag;
 	print_tag(scr, scr->tag, ITEM_FLG_ACTIVE);
 
-	if (!(scr->flags & SCR_FLG_CLIENT_RETAG))
+	if (!(scr->flags & SCR_FLG_CLIENT_RETAG)) {
 		show_windows(tag, 1);
+	}
+
+	update_current_tag_var(scr);
+
+	if (tag->pointer_win != XCB_WINDOW_NONE) {
+		center_window_pointer(tag->pointer_win);
+	}
 }
 
 static void switch_tag(struct screen *scr, enum dir dir)
@@ -3653,7 +3374,7 @@ static void switch_tag(struct screen *scr, enum dir dir)
 			tag = list2tag(scr->tags.next);
 		else
 			tag = list2tag(scr->tag->head.next);
-	} else {
+	} else if (scr->tag) {
 		if (scr->tag->head.prev == &scr->tags) /* head of list */
 			tag = list2tag(scr->tags.prev);
 		else
@@ -3860,15 +3581,14 @@ static void restore_current_tag()
 static void arrange_dock(struct screen *scr)
 {
 	struct list_head *cur, *tmp;
-	int16_t x, y;
+	int16_t x;
 	struct client *lanchor = NULL;
 	struct client *ranchor = NULL;
 
-	scr->items[PANEL_AREA_DOCK].x = scr->x + scr->w;
+	scr->items[PANEL_AREA_DOCK].x = scr->w;
 	scr->items[PANEL_AREA_DOCK].w = 0;
 
 	x = scr->items[PANEL_AREA_DOCK].x;
-	y = scr->panel.y + ITEM_V_MARGIN;
 
 	list_walk_safe(cur, tmp, &scr->dock) { /* find l and r docks */
 		struct client *cli = list2cli(cur);
@@ -3907,7 +3627,9 @@ static void arrange_dock(struct screen *scr)
 
 		x -= w;
 		scr->items[PANEL_AREA_DOCK].w += w;
-		client_moveresize(cli, x, y, cli->w, cli->h);
+
+		xcb_reparent_window(dpy, cli->win, cli->scr->panel.win, x, 0);
+		client_moveresize(cli, x, 0, cli->w, cli->h);
 	}
 
 	scr->items[PANEL_AREA_DOCK].x = x;
@@ -3927,8 +3649,7 @@ static void add_dock(struct client *cli, uint8_t bw)
 {
 	uint16_t h;
 
-	if (dockscr)
-		cli->scr = dockscr;
+	cli->scr = defscr;
 
 	if (cli->flags & CLI_FLG_LDOCK)
 		list_add(&cli->scr->dock, &cli->head);
@@ -3962,7 +3683,7 @@ static void add_dock(struct client *cli, uint8_t bw)
 
 	arrange_dock(cli->scr);
 	raise_window(cli->win);
-	xcb_map_window_checked(dpy, cli->win);
+	xcb_map_window(dpy, cli->win);
 	xcb_flush(dpy);
 }
 
@@ -3975,21 +3696,19 @@ static void del_window(xcb_window_t win)
 
 	dd("delete win %#x\n", win);
 
-	if (toolbar.cli && toolbar.cli->win == win)
-		hide_toolbar();
-
-	if (toolbox.cli && toolbox.cli->win == win)
-		hide_toolbox();
-
-	if (curscr->tag->prev && curscr->tag->prev->win == win)
+	if (curscr->tag->prev != NULL && curscr->tag->prev->win == win) {
 		curscr->tag->prev = NULL;
+	}
 
 	scr = curscr;
 	scr->panel.refresh = 1;
 
 	if (!(cli = win2cli(win))) {
 		tt("deleted unmanaged win %#x\n", win);
-		xcb_unmap_subwindows_checked(dpy, win);
+		xcb_unmap_subwindows(dpy, win);
+		if (scr->tag != NULL && scr->tag->pointer_win != win) {
+			center_window_pointer(scr->tag->pointer_win);
+		}
 		goto flush;
 	}
 
@@ -3998,23 +3717,22 @@ static void del_window(xcb_window_t win)
 		goto out;
 	}
 
-	if (cli->leader != XCB_WINDOW_NONE)
+	if (cli->leader != XCB_WINDOW_NONE) {
 		rescan_ = 1;
+	}
 
 	scr = cli2scr(cli); /* do it before client is freed */
 	free_client(&cli);
 	tt("deleted win %#x\n", win);
 
-	if (scr)
+	if (scr != NULL) {
 		print_title(scr, XCB_WINDOW_NONE);
+	}
 
 out:
-	if (scr && scr->tag->prev && scr->tag->prev->win != XCB_WINDOW_NONE) {
-		struct arg arg = { .cli = scr->tag->prev, .kmap = NULL, };
-		raise_client(&arg);
-		center_pointer(arg.cli);
-	} else if (save_x_ < 0 || save_y_ < 0) {
-		focus_any(0);
+	if (scr->tag != NULL
+		&& (win = last_focused_window(scr->tag)) != XCB_WINDOW_NONE) {
+		focus_window(win);
 	} else {
 		focus_window(rootscr->root);
 		warp_pointer(rootscr->root, save_x_, save_y_);
@@ -4050,23 +3768,52 @@ static uint32_t window_exclusive(xcb_window_t win)
 	return crc;
 }
 
-static void map_window(xcb_window_t win)
+static void map_window(xcb_window_t win, bool focus)
 {
 	xcb_get_geometry_reply_t *g;
 
 	g = xcb_get_geometry_reply(dpy, xcb_get_geometry(dpy, win), NULL);
 
-	if (g) {
+	if (g && focus) {
 		warp_pointer(win, g->width / 2, g->height / 2);
 		tt("map win %#x geo %ux%u+%d+%d\n", win, g->width, g->height,
 		   g->x, g->y);
 		free(g);
 	}
 
-	xcb_map_window_checked(dpy, win);
+	xcb_map_window(dpy, win);
 	raise_window(win);
-	focus_window(win);
+	if (focus) {
+		focus_window(win);
+	}
 	xcb_flush(dpy);
+}
+
+static void handle_popup_window(struct screen *scr, xcb_window_t win,
+	xcb_get_geometry_reply_t *g, bool centered)
+{
+	uint32_t val[1];
+	val[0] = XCB_EVENT_MASK_ENTER_WINDOW;
+	val[0] |= XCB_EVENT_MASK_PROPERTY_CHANGE;
+	val[0] |= XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+	val[0] |= XCB_EVENT_MASK_LEAVE_WINDOW;
+
+	val[0] |= XCB_EVENT_MASK_EXPOSURE;
+	val[0] |= XCB_EVENT_MASK_VISIBILITY_CHANGE;
+
+	xcb_change_window_attributes(dpy, win, XCB_CW_EVENT_MASK, val);
+
+	if (!centered && toolbox.cli != NULL) {
+		g->x = toolbox.cli->x + toolbox.cli->w / 2 - g->width / 2;
+		g->y = toolbox.cli->y + toolbox.cli->h / 2 - g->height / 2;
+	} else {
+		g->x = scr->x + scr->w / 2 - g->width / 2;
+		g->y = scr->top + scr->h / 2 - g->height / 2;
+	}
+
+	window_moveresize(win, g->x, g->y, g->width, g->height);
+	border_width(win, BORDER_WIDTH);
+	map_window(win, false);
 }
 
 static uint8_t ignore_window(xcb_window_t win)
@@ -4082,7 +3829,7 @@ static uint8_t ignore_window(xcb_window_t win)
 		if (stat(path, &st) == 0) {
 			ww("ignore user defined win %#x %s\n", win,
 			  path);
-			map_window(win);
+			map_window(win, false);
 			return 1;
 		}
 	}
@@ -4115,31 +3862,6 @@ static uint8_t ignore_systray(xcb_window_t win)
 	return 0;
 }
 #endif
-
-static bool is_fullscreen_hmd(struct screen *scr, xcb_get_geometry_reply_t *g)
-{
-	return (
-		g->x == scr->x &&
-		g->y == scr->y &&
-		(
-			(g->width == scr->w && g->height == scr->h) ||
-			/*
-			 * This is to handle HMDs which require SBS window.
-			 * The problem is manifested when different kind of
-			 * HMDs are plugged one after and display re-detection
-			 * has not been triggered.
-			 */
-			(g->width == scr->w / 2) ||
-			(g->width / 2 == scr->w)
-		)
-		);
-}
-
-static bool is_fullscreen_size(struct screen *scr, xcb_get_geometry_reply_t *g)
-{
-	return (g->x == scr->x && g->y == scr->y &&
-		g->width == scr->w && g->height == scr->h);
-}
 
 static bool is_inside_screen(struct screen *scr, int x, int y, int w, int h)
 {
@@ -4177,16 +3899,15 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	xcb_get_geometry_reply_t *g;
 	xcb_get_window_attributes_cookie_t c;
 	xcb_get_window_attributes_reply_t *a;
-	bool fullscreen_hmd;
 
 	/* save current pointer coords */
 	pointer2coord(&save_x_, &save_y_, NULL);
 
-	if (win == rootscr->root || win == toolbar.panel.win ||
-	    win == toolbox.win || panel_window(win))
+	if (win == rootscr->root || win == toolbox.win || panel_window(win)) {
 		return NULL;
+	}
 
-	flags = 0;
+	flags = get_window_flags(win);
 	scr = NULL;
 	cli = NULL;
 	a = NULL;
@@ -4247,30 +3968,25 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	}
 #endif
 
-	if (special(win, "popup", sizeof("popup"))) {
-		flags &= ~CLI_FLG_PANEL;
-		flags |= CLI_FLG_POPUP;
-	}
-
 	if (window_status(win) == WIN_STATUS_UNKNOWN) {
 		ww("attempted to add invalid win %#x | %d\n", win, __LINE__);
 		goto out;
 	}
 
-	if (!(flags & CLI_FLG_PANEL))
+	if (!(flags & CLI_FLG_PANEL)) {
 		crc = window_exclusive(win);
-	else
+	} else {
 		crc = 0;
+	}
 
-	if (g->width <= WIN_WIDTH_MIN || g->height <= WIN_HEIGHT_MIN) {
+	if (g->width <= MIN_WIN_WIDTH || g->height <= MIN_WIN_HEIGHT) {
 		/* FIXME: current assumption is that window is not supposed
 		 * to be shown
 		 */
 		tt("ignore tiny window %#x geo %ux%u%+d%+d\n", win, g->width,
 		   g->height, g->x, g->y);
-		xcb_change_property_checked(dpy, XCB_PROP_MODE_APPEND,
-					    rootscr->root, a_client_list,
-					    XCB_ATOM_WINDOW, 32, 1, &win);
+		xcb_change_property(dpy, XCB_PROP_MODE_APPEND, rootscr->root,
+			a_client_list, XCB_ATOM_WINDOW, 32, 1, &win);
 		xcb_flush(dpy);
 		flags |= CLI_FLG_TINY;
 		goto out;
@@ -4278,7 +3994,7 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 
 	if (leader != XCB_WINDOW_NONE && !win2cli(leader)) {
 		tt("ignore win %#x with hidden leader %#x\n", win, leader);
-		map_window(win);
+		map_window(win, true);
 	}
 
 	tag = NULL;
@@ -4301,18 +4017,22 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 		scr = defscr;
 	}
 
-	fullscreen_hmd = is_fullscreen_hmd(scr, g);
-
-	if ((scr->flags & SCR_FLG_HMD) && !fullscreen_hmd) {
-		tt("Skip HMD '%s' wh (%u %u) for win %#x\n", scr->name,
-		   scr->w, scr->h, win);
-		scr = defscr;
+	if (scr->tag) {
+		scr->tag->pointer_win = pointer2win();
 	}
 
-	if (fullscreen_hmd || is_fullscreen_size(scr, g)) {
-		if (scr->panel.win == XCB_NONE) {
-			flags |= CLI_FLG_FULLSCREEN;
-		}
+	if (special(win, "popup", sizeof("popup"))) {
+		flags &= ~CLI_FLG_PANEL;
+		flags |= CLI_FLG_POPUP;
+		handle_popup_window(defscr, win, g, true);
+		goto out;
+	}
+
+	if (special(win, "window", sizeof("window"))) {
+		flags &= ~CLI_FLG_PANEL;
+		flags |= CLI_FLG_POPUP;
+		handle_popup_window(defscr, win, g, false);
+		goto out;
 	}
 
 	if ((cli = win2cli(win))) {
@@ -4340,7 +4060,7 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	}
 
 	/* tell x server to restore window upon our sudden exit */
-	xcb_change_save_set_checked(dpy, XCB_SET_MODE_INSERT, win);
+	xcb_change_save_set(dpy, XCB_SET_MODE_INSERT, win);
 
 	if (!cli) {
 		cli = calloc(1, sizeof(*cli));
@@ -4349,6 +4069,8 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 			goto out;
 		}
 	}
+
+	set_window_flags(win, flags);
 
 	cli->div = 1;
 	cli->inc = 0;
@@ -4363,6 +4085,7 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	cli->output.y = scr->y;
 
 #define DONT_CENTER (\
+	CLI_FLG_FULLSCREEN |\
 	CLI_FLG_TOPLEFT |\
 	CLI_FLG_TOPRIGHT |\
 	CLI_FLG_BOTLEFT |\
@@ -4415,17 +4138,20 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	val[0] = XCB_EVENT_MASK_ENTER_WINDOW;
 	val[0] |= XCB_EVENT_MASK_PROPERTY_CHANGE;
 	val[0] |= XCB_EVENT_MASK_STRUCTURE_NOTIFY;
+	val[0] |= XCB_EVENT_MASK_FOCUS_CHANGE;
 
-	if (cli->flags & CLI_FLG_POPUP)
+	if (cli->flags & CLI_FLG_POPUP) {
 		val[0] |= XCB_EVENT_MASK_LEAVE_WINDOW;
+	}
 
-	xcb_change_window_attributes_checked(dpy, win, XCB_CW_EVENT_MASK, val);
-	unfocus_clients(curscr->tag);
+	xcb_change_window_attributes(dpy, win, XCB_CW_EVENT_MASK, val);
 	list_add(&cli->tag->clients, &cli->head);
 	list_add(&clients, &cli->list); /* also add to global list of clients */
 
-	if (cli->flags & CLI_FLG_FULLSCREEN) {
+	if (cli->flags & CLI_FLG_FULLSCREEN
+		&& curscr->panel.win == XCB_WINDOW_NONE) {
 		border_w = 0;
+		client_moveresize(cli, scr->x, scr->y, scr->w, scr->h);
 	} else {
 		border_w = BORDER_WIDTH;
 		client_moveresize(cli, g->x, g->y, g->width, g->height);
@@ -4435,10 +4161,10 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 
 	if (scr->tag != cli->tag) {
 		window_state(cli->win, XCB_ICCCM_WM_STATE_ICONIC);
-		xcb_unmap_window_checked(dpy, cli->win);
+		xcb_unmap_window(dpy, cli->win);
 	} else {
 		window_state(cli->win, XCB_ICCCM_WM_STATE_NORMAL);
-		xcb_map_window_checked(dpy, cli->win);
+		xcb_map_window(dpy, cli->win);
 		center_pointer(cli);
 	}
 
@@ -4471,9 +4197,9 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	/* workaround for some windows being not mapped at once */
 	if (!cli->pid) {
 		ww("== remap win %#x ==\n", cli->win);
-		xcb_map_window_checked(dpy, cli->win);
+		xcb_map_window(dpy, cli->win);
 		raise_window(cli->win);
-		focus_window(cli->win);
+		focus_client(cli);
 		xcb_flush(dpy);
 	}
 
@@ -4499,30 +4225,29 @@ static void raise_client(struct arg *arg)
 		return;
 	} else if (!arg->cli && arg->kmap) {
 		xcb_window_t win = pointer2win();
-		if (win)
+		if (win) {
 			add_window(win, WIN_FLG_USER);
+		}
 		return;
 	} else if (!arg->cli) {
-		if ((arg->cli = front_client(curscr->tag)))
+		if ((arg->cli = front_client(curscr->tag))) {
 			unfocus_window(arg->cli->win);
-
-		if (!(arg->cli = pointer2cli()))
+		}
+		if (!(arg->cli = pointer2cli())) {
 			return;
+		}
 	}
 
 	update_head(arg->cli);
+	destroy_toolbox();
 	raise_window(arg->cli->win);
-	focus_window(arg->cli->win);
+	focus_client(arg->cli);
 	arg->cli->ts = time_us();
 	store_client(arg->cli, 0);
 
-	if (arg->kmap && arg->kmap->arg == 1)
-		toolbox.visible ? hide_toolbox() : show_toolbox(arg->cli);
-	else
-		show_toolbox(arg->cli);
-
-	if (!arg->data)
+	if (!arg->data) {
 		pointer2coord(&save_x_, &save_y_, NULL);
+	}
 }
 
 static int screen_panel(xcb_window_t win)
@@ -4531,8 +4256,9 @@ static int screen_panel(xcb_window_t win)
 
 	list_walk(cur, &screens) {
 		struct screen *scr = list2screen(cur);
-		if (scr->panel.win == win)
+		if (scr->panel.win == win) {
 			return 1;
+		}
 	}
 	return 0;
 }
@@ -4543,11 +4269,10 @@ static void hide_leader(xcb_window_t win)
 
 	if (leader != XCB_WINDOW_NONE) {
 		struct client *cli = win2cli(leader);
-
-		if (cli)
+		if (cli) {
 			free_client(&cli);
-
-		xcb_unmap_window_checked(dpy, leader);
+		}
+		xcb_unmap_window(dpy, leader);
 	}
 }
 
@@ -4582,20 +4307,20 @@ static void scan_clients(bool rescan)
 	/* map clients onto the current screen */
 
 	for (i = 0, n = 0; i < nn; i++) {
-		if (screen_panel(wins[i]))
+		if (screen_panel(wins[i])) {
 			continue;
-		else if (wins[i] == toolbox.win)
+		} else if (wins[i] == toolbox.win) {
 			continue;
-		else if (wins[i] == toolbar.panel.win)
+		} else if (rescan && win2cli(wins[i])) {
 			continue;
-		else if (rescan && win2cli(wins[i]))
-			continue;
+		}
 
 		add_window(wins[i], flags);
 		n++;
 
-		if (rescan)
+		if (rescan) {
 			continue;
+		}
 
 		/* gotta do this otherwise empty windows are being shown
 		 * in certain situations e.g. when adding systray clients
@@ -4626,98 +4351,37 @@ static int tag_pointed(struct tag *tag, int16_t x, int16_t y)
 	return 0;
 }
 
-static inline void do_retag(struct tag *tag, struct client *cli)
+static inline void do_retag(struct screen *scr, struct tag *tag,
+	struct client *cli)
 {
-	set_crtc_brightness(curscr->crtc, 0);
+	set_crtc_brightness(scr->crtc, 0);
 
-	hide_toolbox();
 	window_state(cli->win, XCB_ICCCM_WM_STATE_ICONIC);
-	xcb_unmap_window_checked(dpy, cli->win);
+	xcb_unmap_window(dpy, cli->win);
 	xcb_flush(dpy);
 
 	list_del(&cli->head);
 	list_add(&tag->clients, &cli->head); /* re-tag window */
 
+	cli->scr = scr;
 	cli->tag = tag;
-	cli->scr = curscr;
 	store_client(cli, 0);
-	print_tag(curscr, tag, ITEM_FLG_FOCUSED);
+	print_tag(scr, tag, ITEM_FLG_FOCUSED);
 
-	root_fade_in(0, curscr);
-}
+	xcb_unmap_window(dpy, cli->win);
 
-static void retag_marked_client(struct tag *tag)
-{
-	if (retag_cli == NULL) {
-		return;
-	}
-
-	do_retag(tag, retag_cli);
-	retag_cli = NULL;
-}
-
-static void motion_retag(int16_t x, int16_t y)
-{
-	struct client *cli;
-	struct list_head *cur;
-	struct tag *tag;
-
-	if (!motion_cli)
-		return;
-
-	tag = NULL;
-	cli = motion_cli;
-	motion_cli = NULL;
-
-	list_walk(cur, &curscr->tags) {
-		tag = list2tag(cur);
-
-		if (tag_pointed(tag, x, y))
-			break;
-
-		tag = NULL;
-	}
-
-	if (!tag)
-		return;
-
-	if (cli->scr != curscr) {
-		/* new screen can have different size so place window in
-		 * top-left corner */
-		x = curscr->x;
-		y = curscr->y;
-	} else { /* use initial coords */
-		x = motion_init_x;
-		y = motion_init_y;
-	}
-
-	motion_init_x = motion_init_y = 0;
-	client_moveresize(cli, x, y, cli->w, cli->h);
-	do_retag(tag, cli);
+	root_fade_in(0, scr);
 }
 
 static void select_tag(struct screen *scr, int16_t x, int16_t y)
 {
-	struct client *tmp;
 	struct list_head *cur;
 	struct tag *prev;
-
-	toolbar.cli = NULL;
-	hide_toolbar();
 
 	if (scr->tag && tag_pointed(scr->tag, x, y)) {
 		curscr->flags |= SCR_FLG_SWITCH_WINDOW_NOWARP;
 		switch_window(curscr, DIR_NEXT);
 		return;
-	} else if (retag_cli != NULL) {
-		list_walk(cur, &scr->tags) { /* find tag */
-			struct tag *tag = list2tag(cur);
-
-			if (tag_pointed(tag, x, y)) {
-				retag_marked_client(tag);
-				return; /* no more actions */
-			}
-		}
 	} else if (scr->tag) { /* deselect current tag instantly */
 		print_tag(scr, scr->tag, ITEM_FLG_NORMAL);
 	}
@@ -4742,11 +4406,7 @@ static void select_tag(struct screen *scr, int16_t x, int16_t y)
 
 		show_windows(scr->tag, 0);
 	}
-
-	if ((tmp = front_client(scr->tag)))
-		show_toolbox(tmp);
-	else
-		hide_toolbox();
+	update_current_tag_var(scr);
 
 	if (scr->panel.win == XCB_WINDOW_NONE)
 		return;
@@ -4842,7 +4502,7 @@ static int add_tag(struct screen *scr, const char *name, uint8_t id,
 	return pos + tag->w + panel_space;
 }
 
-static int tag_del(struct screen *scr, uint8_t id)
+static int del_tag(struct screen *scr, uint8_t id)
 {
 	struct list_head *cur;
 
@@ -4901,7 +4561,7 @@ static int init_tags(struct screen *scr)
 		if ((st.st_mode & S_IFMT) != S_IFDIR)
 			delete = 1;
 
-		if (delete && tag_del(scr, i))
+		if (delete && del_tag(scr, i))
 			continue;
 
 		sprintf(path, "%s/screens/%d/tags/%d/name", homedir, scr->id, i);
@@ -5019,6 +4679,10 @@ static void refresh_panel(uint8_t id)
 		if (scr->id != id)
 			continue;
 
+		ii("scr %u tag '%s'\n", id, scr->tag ? scr->tag->name : "nil");
+		if (scr->tag == NULL) {
+			continue;
+		}
 		print_tag(scr, scr->tag, ITEM_FLG_NORMAL);
 		reinit_panel(scr);
 		break;
@@ -5040,18 +4704,18 @@ static void grab_key(xcb_key_symbols_t *syms, struct keymap *kmap)
 	kmap->key = *key;
 	free(key);
 
-	c = xcb_grab_key_checked(dpy, 1, rootscr->root, kmap->mod, kmap->key,
-				 XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
+	c = xcb_grab_key(dpy, 1, rootscr->root, kmap->mod, kmap->key,
+		XCB_GRAB_MODE_ASYNC, XCB_GRAB_MODE_ASYNC);
 	e = xcb_request_check(dpy, c);
         if (e) {
-		ee("xcb_grab_key_checked() failed, err=%d\n", e->error_code);
+		ee("xcb_grab_key() failed, err=%d\n", e->error_code);
 		kmap->key = 0;
 	}
 
 #ifdef TRACE
 	if (!e) {
-		ii("grab mod %#x + key %#x (sym=%#x)\n", kmap->mod,
-		   kmap->key, kmap->sym);
+		ii("grab mod %#x + key %#x (sym=%#x name='%s')\n", kmap->mod,
+			kmap->key, kmap->sym, kmap->keyname);
 	}
 #endif
 }
@@ -5082,8 +4746,9 @@ static void map_key(const char *path, xcb_key_symbols_t *syms, uint16_t mod,
 	/* first check if we just re-bind existing action */
 	list_walk(cur, &keymap) {
 		kmap = list2keymap(cur);
-		if (strcmp(kmap->actname, action) != 0)
+		if (strcmp(kmap->actname, action) != 0) {
 			continue;
+		}
 
 		kmap->mod = mod;
 		kmap->sym = sym;
@@ -5092,11 +4757,13 @@ static void map_key(const char *path, xcb_key_symbols_t *syms, uint16_t mod,
 		if (!kmap->key) {
 			ww("nack re-map %s to %s\n", kmap->actname, keyname);
 		} else {
-			if (kmap->alloc)
+			if (kmap->allocated) {
 				free(kmap->keyname);
-			kmap->alloc = 1;
-			kmap->keyname = strdup("keyname");
-			tt("re-map %s to %s\n", kmap->actname, keyname);
+			}
+			kmap->allocated = true;
+			kmap->keyname = strdup(keyname);
+			dd("re-map '%s' to '%s' kmap %p\n", kmap->actname,
+				keyname, kmap);
 		}
 		goto out;
 	}
@@ -5113,7 +4780,7 @@ static void map_key(const char *path, xcb_key_symbols_t *syms, uint16_t mod,
 	if (!kmap->key) {
 		free(kmap);
 	} else {
-		kmap->alloc = 1;
+		kmap->allocated = true;
 		kmap->keyname = strdup(keyname);
 		kmap->actname = "spawn";
 		kmap->action = spawn;
@@ -5122,47 +4789,6 @@ static void map_key(const char *path, xcb_key_symbols_t *syms, uint16_t mod,
 	}
 out:
 	close(fd);
-}
-
-static void init_toolbar_keys(xcb_key_symbols_t *syms)
-{
-	xcb_keycode_t *key;
-
-	key = xcb_key_symbols_get_keycode(syms, XK_Left);
-	if (!key) {
-		ee("xcb_key_symbols_get_keycode(sym=%#x) failed\n", XK_Left);
-		return;
-	}
-
-	toolbar.kprev = *key;
-	free(key);
-
-	key = xcb_key_symbols_get_keycode(syms, XK_Right);
-	if (!key) {
-		ee("xcb_key_symbols_get_keycode(sym=%#x) failed\n", XK_Right);
-		return;
-	}
-
-	toolbar.knext = *key;
-	free(key);
-
-	key = xcb_key_symbols_get_keycode(syms, XK_Return);
-	if (!key) {
-		ee("xcb_key_symbols_get_keycode(sym=%#x) failed\n", XK_Return);
-		return;
-	}
-
-	toolbar.kenter = *key;
-	free(key);
-
-	key = xcb_key_symbols_get_keycode(syms, XK_Escape);
-	if (!key) {
-		ee("xcb_key_symbols_get_keycode(sym=%#x) failed\n", XK_Escape);
-		return;
-	}
-
-	toolbar.kclose = *key;
-	free(key);
 }
 
 static void init_keys(void)
@@ -5185,35 +4811,35 @@ static void init_keys(void)
 	tmp = strlen(path);
 	ptr = path + tmp;
 	len -= tmp;
+
 	for (i = 33; i < 127; i++) {
 		snprintf(ptr, len, "mod_%c", i);
-		if (stat(path, &st) < 0)
+		if (stat(path, &st) < 0) {
 			continue;
+		}
 		map_key(path, syms, MOD, i, buf, ptr);
 	}
+
 	for (i = 1; i < 13; i++) {
 		snprintf(ptr, len, "mod_f%u", i);
-		if (stat(path, &st) < 0)
+		if (stat(path, &st) < 0) {
 			continue;
+		}
 		map_key(path, syms, MOD, XK_F1 + (i - 1), buf, ptr);
 	}
+
 	for (i = 1; i < 13; i++) {
 		snprintf(ptr, len, "shift_f%u", i);
-		if (stat(path, &st) < 0)
+		if (stat(path, &st) < 0) {
 			continue;
+		}
 		map_key(path, syms, SHIFT, XK_F1 + (i - 1), buf, ptr);
 	}
-	for (i = 0; i < ARRAY_SIZE(kmap_def); i++) {
-		snprintf(ptr, len, "%s", kmap_def[i].keyname);
-		if (stat(path, &st) < 0)
-			continue;
-		ii("path: %s\n", path);
-	}
-	snprintf(ptr, len, "%s", "ctrl_alt_delete");
-	if (stat(path, &st) == 0)
-		map_key(path, syms, CTRL | ALT, XK_Delete, buf, ptr);
 
-	init_toolbar_keys(syms);
+	snprintf(ptr, len, "%s", "ctrl_alt_delete");
+	if (stat(path, &st) == 0) {
+		map_key(path, syms, CTRL | ALT, XK_Delete, buf, ptr);
+	}
 
 	xcb_key_symbols_free(syms);
 }
@@ -5221,12 +4847,12 @@ static void init_keys(void)
 static void destroy_panel(struct screen *scr)
 {
 	if (scr->panel.gc != XCB_NONE) {
-		xcb_free_gc_checked(dpy, scr->panel.gc);
+		xcb_free_gc(dpy, scr->panel.gc);
 		scr->panel.gc = XCB_NONE;
 	}
 
 	if (scr->panel.win != XCB_WINDOW_NONE) {
-		xcb_destroy_window_checked(dpy, scr->panel.win);
+		xcb_destroy_window(dpy, scr->panel.win);
 		scr->panel.win = XCB_WINDOW_NONE;
 	}
 
@@ -5330,7 +4956,7 @@ static bool create_panel(struct screen *scr)
 	val[0] = val[1] = get_color(NORMAL_BG);
 	xcb_create_gc(dpy, scr->panel.gc, scr->panel.win, mask, val);
 
-	xcb_map_window_checked(dpy, scr->panel.win);
+	xcb_map_window(dpy, scr->panel.win);
 
 	ii("screen %d, panel %#x geo %ux%u+%d+%d\n", scr->id, scr->panel.win,
 	   scr->w, panel_height, scr->x, scr->panel.y);
@@ -5350,7 +4976,7 @@ static void tray_notify(xcb_atom_t atom)
 	e.data.data32[1] = atom;
 	e.data.data32[2] = defscr->panel.win;
 
-	xcb_send_event_checked(dpy, 0, rootscr->root, 0xffffff, (void *) &e);
+	xcb_send_event(dpy, 0, rootscr->root, 0xffffff, (void *) &e);
 }
 
 static void init_tray(void)
@@ -5437,7 +5063,8 @@ static void init_fonts(void)
 	} else {
 		set_text_font(menu_text, icon_font, font_size);
 		set_text_str(menu_text, menu_icon, menu_icon_len);
-		set_text_color(menu_text, get_color(NORMAL_FG), get_color(NORMAL_BG));
+		set_text_color(menu_text, get_color(NORMAL_FG),
+			get_color(NORMAL_BG));
 		get_text_size(menu_text, &menu_w, &menu_h);
 	}
 
@@ -5446,21 +5073,17 @@ static void init_fonts(void)
 	} else {
 		set_text_font(div_text, text_font, font_size);
 		set_text_str(div_text, div_icon, div_icon_len);
-		set_text_color(div_text, get_color(NORMAL_FG), get_color(NORMAL_BG));
+		set_text_color(div_text, get_color(NORMAL_FG),
+			get_color(NORMAL_BG));
 		get_text_size(div_text, &div_w, &div_h);
-	}
-
-	if (!(toolbar.panel.text = create_text())) {
-		ww("failed to allocate toolbar text\n");
-	} else {
-		set_text_font(toolbar.panel.text, icon_font, font_size);
 	}
 
 	if (!(toolbox.text = create_text())) {
 		ww("failed to allocate toolbox text\n");
 	} else {
 		set_text_font(toolbox.text, icon_font, font_size);
-		set_text_color(toolbox.text, get_color(NOTICE_FG), get_color(NOTICE_BG));
+		set_text_color(toolbox.text, get_color(TOOLBOX_FG),
+			get_color(TOOLBOX_BG));
 	}
 }
 
@@ -5674,20 +5297,6 @@ static void init_output(struct output *out)
 	out->info = NULL;
 }
 
-static void outputs_ready(void)
-{
-	FILE *f;
-	char path[homelen + sizeof("/tmp/outputs-ready")];
-
-	sprintf(path, "%s/tmp/outputs-ready", homedir);
-
-	if ((f = fopen(path, "w+"))) {
-		fclose(f);
-	} else {
-		ee("failed to create '%s'\n", path);
-	}
-}
-
 static void init_outputs(void)
 {
 	struct stat st;
@@ -5761,7 +5370,6 @@ static void init_outputs(void)
 	list_init(&clients); /* now can safely reset client's list */
 
 	init_tray();
-	init_toolbox();
 	focus_root();
 	scan_clients(false);
 
@@ -5774,35 +5382,34 @@ static void init_outputs(void)
 		 scr->h, scr->x, scr->y, scr->x + scr->w, scr->y + scr->h);
 	}
 
-	outputs_ready();
-
-	/* find and flag HMD display */
-	find_hmd_screen();
-
 	restore_current_tag();
 }
 
 static void load_color(const char *path, struct color *color)
 {
 	uint8_t buf[sizeof("0xffffff")];
+	uint32_t tmp;
 	int fd;
 	FILE *f;
+
+	color->val = color->def;
 
 	fd = open(path, O_RDONLY);
 	if (fd < 3) {
 		if ((f = fopen(path, "w"))) {
-			fprintf(f, "%#x", color->def);
+			fprintf(f, "%#x", color->val);
 			fclose(f);
 		}
 	} else { /* at least 0x0 */
 		memset(buf, 0, sizeof(buf));
 		read(fd, buf, sizeof(buf));
 		close(fd);
-		color->val = strtol((const char *) buf, NULL, 16);
+		errno = 0;
+		tmp = strtol((const char *) buf, NULL, 16);
+		if (errno == 0) {
+			color->val = tmp;
+		}
 	}
-
-	if (color->val == 0)
-		color->val = color->def;
 }
 
 static void init_colors(void)
@@ -5824,7 +5431,7 @@ static void focus_screen(uint8_t id)
 	list_walk(cur, &screens) {
 		struct screen *scr = list2screen(cur);
 		if (scr->id == id) {
-			ii("focus screen %u tag %s\n", id, scr->tag->name);
+			dd("focus screen %u tag %s\n", id, scr->tag->name);
 			focus_tag(scr, scr->tag);
 			curscr = scr;
 			warp_pointer(rootscr->root, curscr->x + curscr->w / 2,
@@ -5834,7 +5441,7 @@ static void focus_screen(uint8_t id)
 	}
 }
 
-static void focus_tagwin_req(uint8_t id, xcb_window_t win)
+static void focus_tag_by_id(uint8_t id)
 {
 	struct list_head *curscr;
 
@@ -5844,228 +5451,92 @@ static void focus_tagwin_req(uint8_t id, xcb_window_t win)
 
 		list_walk(curtag, &scr->tags) {
 			struct tag *tag = list2tag(curtag);
-			struct client *cli;
-			struct arg arg;
-
-			if (tag->id != id) {
-				continue;
-			} else if ((cli = tag2cli(tag, win))) {
-				arg.cli = cli;
-				arg.kmap = NULL;
-				raise_client(&arg);
-				center_pointer(cli);
-			}
-
-			focus_tag(scr, tag);
-			dd("focus scr %u tag %s win %#x\n", scr->id, tag->name,
-			 win);
-			return;
-		}
-	}
-}
-
-static void focus_window_req(xcb_window_t win)
-{
-	struct list_head *cur;
-
-	if (win == XCB_WINDOW_NONE)
-		return;
-
-	list_walk(cur, &clients) {
-		struct arg arg = { .cli = glob2client(cur), .kmap = NULL, };
-
-		if (arg.cli->win == win) {
-			struct screen *scr;
-
-			if (!(scr = cli2scr(arg.cli))) {
-				ww("cannot focus offscreen win %#x\n", win);
+			if (tag && tag->id == id) {
+				focus_tag(scr, tag);
 				return;
 			}
+		}
+	}
+}
 
-			if (!arg.cli->tag) {
-				ww("cannot focus tagless win %#x\n", win);
-				return;
+static void focus_window_request(xcb_window_t win)
+{
+	if (win != XCB_WINDOW_NONE) {
+		raise_window(win);
+		center_window_pointer(win);
+	}
+}
+
+static void move_window_request(xcb_window_t win)
+{
+	struct client *cli;
+
+	if (win == XCB_WINDOW_NONE) {
+		return;
+	} else if ((cli = win2cli(win)) == NULL) {
+		return;
+	}
+
+	cli->flags |= CLI_FLG_MOVE;
+
+	center_pointer(cli);
+	raise_window(win);
+	init_motion(win);
+
+	motion_menu = true;
+}
+
+static void place_window_request(xcb_window_t win, enum winpos pos)
+{
+	struct arg arg = {0};
+
+	if (win == XCB_WINDOW_NONE) {
+		return;
+	} else if ((arg.cli = win2cli(win)) == NULL) {
+		return;
+	}
+
+	arg.scr = get_current_screen();
+	arg.cli->pos = pos;
+	place_window(&arg);
+}
+
+static void pin_window_request(xcb_window_t win)
+{
+	struct arg arg = {0};
+
+	if (win == XCB_WINDOW_NONE) {
+		return;
+	}
+	if ((arg.cli = win2cli(win)) == NULL) {
+		return;
+	}
+
+	pin_window(&arg);
+}
+
+static void retag_window_request(xcb_window_t win, uint8_t tag_id)
+{
+	struct list_head *scr_it;
+
+	if (win == XCB_WINDOW_NONE) {
+		return;
+	}
+
+	list_walk(scr_it, &screens) {
+		struct screen *scr = list2screen(scr_it);
+		struct list_head *tag_it;
+		list_walk(tag_it, &scr->tags) {
+			struct tag *tag = list2tag(tag_it);
+			if (tag != NULL && tag->id == tag_id) {
+				struct client *cli = win2cli(win);
+				if (cli != NULL) {
+					do_retag(scr, tag, cli);
+					return;
+				}
 			}
-
-			curscr = scr;
-			focus_tag(curscr, arg.cli->tag);
-			raise_client(&arg);
-			center_pointer(arg.cli);
-
-			ii("focus screen %u tag %s win %#x\n",
-			   curscr->id,
-			   arg.cli->tag ? arg.cli->tag->name : "<nil>",
-			   win);
-			return;
 		}
 	}
-}
-
-static uint32_t clients_list_seq;
-
-static void update_seq()
-{
-	char path[homelen + sizeof("/tmp/.seq")];
-	FILE *f;
-
-	sprintf(path, "%s/tmp/.seq", homedir); /* NOTE: path storage re-used */
-
-	if (!(f = fopen(path, "w+"))) {
-		ee("fopen(%s) failed, %s\n", path, strerror(errno));
-		return;
-	}
-
-	fprintf(f, "%u\n", clients_list_seq++);
-	fclose(f);
-}
-
-static uint16_t count_clients(struct tag *tag)
-{
-	uint16_t clicnt = 0;
-	struct list_head *cur;
-
-	list_walk(cur, &tag->clients) {
-		struct client *cli = list2cli(cur);
-		enum winstatus stat = window_status(cli->win);
-
-		if (stat != WIN_STATUS_UNKNOWN)
-			clicnt++;
-	}
-
-	return clicnt;
-}
-
-static void dump_tags(void)
-{
-	struct list_head *cur;
-	char path[homelen + sizeof("/tmp/tags")];
-	int fd;
-	char buf[256] = {0};
-
-	sprintf(path, "%s/tmp/tags", homedir);
-
-	if ((fd = open(path, O_WRONLY | O_TRUNC | O_CREAT)) < 0) {
-		ee("failed to open file %s, %s\n", path, strerror(errno));
-		return;
-	}
-
-	list_walk(cur, &screens) {
-		struct list_head *curtag;
-		struct screen *scr = list2screen(cur);
-
-		list_walk(curtag, &scr->tags) {
-			struct tag *tag = list2tag(curtag);
-			uint8_t current;
-			uint16_t clicnt = count_clients(tag);
-			struct client *cli;
-			xcb_window_t win;
-
-			if ((cli = front_client(tag)))
-				win = cli->win;
-			else
-				win = XCB_WINDOW_NONE;
-
-			curscr->tag == tag ? (current = 1) : (current = 0);
-			snprintf(buf, sizeof(buf),
-			  "%u\t%u\t%s\t%ux%u%+d%+d\t%u\t%u\t%#x\n", scr->id,
-			  tag->id, tag->name, tag->w, panel_height,
-			  tag->x, scr->panel.y, clicnt, current, win);
-			write(fd, buf, strlen(buf));
-			memset(buf, 0, sizeof(buf));
-		}
-	}
-
-	close(fd);
-	update_seq();
-}
-
-static void dump_screens(void)
-{
-	struct list_head *cur;
-	char path[homelen + sizeof("/tmp/screens")];
-	FILE *f;
-
-	sprintf(path, "%s/tmp/screens", homedir);
-
-	if (!(f = fopen(path, "w+"))) {
-		ee("fopen(%s) failed, %s\n", path, strerror(errno));
-		return;
-	}
-
-	list_walk(cur, &screens) {
-		struct screen *scr = list2screen(cur);
-		char current;
-
-		curscr == scr ? (current = '*') : (current = ' ');
-		fprintf(f, "%u\t%s\t%ux%u%+d%+d\t%c\n", scr->id, scr->name,
-			scr->w, scr->h + panel_height + PANEL_SCREEN_GAP,
-			scr->x, scr->y, current);
-	}
-
-	fclose(f);
-	update_seq();
-}
-
-static void dump_clients(uint8_t all)
-{
-	char path[homelen + sizeof("/tmp/clients")];
-	struct list_head *cur;
-	FILE *f;
-
-	sprintf(path, "%s/tmp/clients", homedir);
-
-	if (!(f = fopen(path, "w+"))) {
-		ee("fopen(%s) failed, %s\n", path, strerror(errno));
-		return;
-	}
-
-	list_walk(cur, &clients) {
-		struct sprop title;
-		char temp[sizeof("255 ") + TAG_NAME_MAX +
-			  2 * sizeof("0xffffffff ") + sizeof("65535 ")];
-		struct client *cli = glob2client(cur);
-		xcb_window_t win = pointer2win();
-		enum winstatus status;
-		const char *tag;
-		char current;
-
-		cli->win == win ? (current = '*') : (current = ' ');
-		status = window_status(cli->win);
-
-		if (!all && status == WIN_STATUS_UNKNOWN)
-			continue;
-		else if (!all && cli->flags & CLI_FLG_DOCK)
-			continue;
-		else if (!all && cli->flags & CLI_FLG_TRAY)
-			continue;
-
-		if (cli->tag)
-			tag = cli->tag->name;
-		else if (cli->flags & CLI_FLG_DOCK)
-			tag = "<dock>";
-		else if (cli->flags & CLI_FLG_TRAY)
-			tag = "<tray>";
-		else
-			tag = "<nil>";
-
-		snprintf(temp, sizeof(temp), "%c\t%u\t%s\t%#x\t%d\t",
-			 current, cli->scr->id, tag, cli->win,
-			 win2pid(cli->win));
-		fwrite(temp, strlen(temp), 1, f);
-
-		get_sprop(&title, cli->win, a_net_wm_name, UINT_MAX);
-
-		if (!title.ptr || !title.len) {
-			fputs("<nil>\n", f);
-		} else {
-			fwrite(title.str, title.len, 1, f);
-			fputc('\n', f);
-			free(title.ptr);
-		}
-	}
-
-	fclose(f);
-	update_seq();
 }
 
 #define match(str0, str1) strncmp(str0, str1, sizeof(str1) - 1) == 0
@@ -6093,47 +5564,77 @@ static void handle_user_request(int fd)
 		name.ptr = NULL;
 	}
 
-	tt("handle request '%s' len %u\n", name.str, name.len);
+	ii("handle request '%s' len %u\n", name.str, name.len);
 
 	if (match(name.str, "reload-keys")) {
 		init_keys();
-	} else if (match(name.str, "lock")) {
-		run(strdup("xscreensaver-command -lock"));
-	} else if (match(name.str, "list-clients")) {
-		dump_clients(0);
-	} else if (match(name.str, "list-clients-all")) {
-		dump_clients(1);
-	} else if (match(name.str, "list-screens")) {
-		dump_screens();
-	} else if (match(name.str, "list-tags")) {
-		dump_tags();
+	} else if (match(name.str, "screen-locked")) {
+		if (curscr != NULL) {
+			xcb_unmap_window(dpy, curscr->panel.win);
+		}
+	} else if (match(name.str, "screen-unlocked")) {
+		if (curscr != NULL) {
+			xcb_map_window(dpy, curscr->panel.win);
+		}
 	} else if (match(name.str, "refresh-panel")) {
 		const char *arg = &name.str[sizeof("refresh-panel")];
-		if (arg)
+		if (arg != NULL) {
 			refresh_panel(atoi(arg));
+		}
 	} else if (match(name.str, "focus-screen")) {
 		const char *arg = &name.str[sizeof("focus-screen")];
-		if (arg)
+		if (arg != NULL) {
 			focus_screen(atoi(arg));
+		}
 	} else if (match(name.str, "focus-tag")) {
-		const char *tagstr = &name.str[sizeof("focus-tag")];
-		char *winstr = NULL;
-		uint8_t id;
-
-		errno = 0;
-		id = strtol(tagstr, &winstr, 10);
-		if (!errno) {
-			xcb_window_t win = strtol(winstr, NULL, 16);
-			if (!errno)
-				focus_tagwin_req(id, win);
+		const char *arg = &name.str[sizeof("focus-tag")];
+		if (arg != NULL) {
+			focus_tag_by_id(atoi(arg));
+		}
+	} else if (match(name.str, "move-window")) {
+		const char *arg = &name.str[sizeof("move-window")];
+		if (arg != NULL) {
+			move_window_request(atoi(arg));
+		}
+	} else if (match(name.str, "retag-window")) {
+		const char *arg = &name.str[sizeof("retag-window")];
+		if (arg != NULL) {
+			const char *arg2 = strchr(arg, ' ');
+			if (arg2 != NULL) {
+				retag_window_request(atoi(arg), atoi(arg2));
+			}
+		}
+	} else if (match(name.str, "pin-window")) {
+		const char *arg = &name.str[sizeof("pin-window")];
+		if (arg != NULL) {
+			pin_window_request(atoi(arg));
+		}
+	} else if (match(name.str, "expand-window")) {
+		const char *arg = &name.str[sizeof("expand-window")];
+		if (arg != NULL) {
+			place_window_request(atoi(arg), WIN_POS_FILL);
+		}
+	} else if (match(name.str, "center-window")) {
+		const char *arg = &name.str[sizeof("center-window")];
+		if (arg != NULL) {
+			place_window_request(atoi(arg), WIN_POS_CENTER);
+		}
+	} else if (match(name.str, "close-window")) {
+		const char *arg = &name.str[sizeof("close-window")];
+		if (arg != NULL) {
+			close_window(atoi(arg));
 		}
 	} else if (match(name.str, "focus-window")) {
-		const char *str = &name.str[sizeof("focus-window")];
-
-		errno = 0;
-		xcb_window_t win = strtol(str, NULL, 16);
-		if (!errno)
-			focus_window_req(win);
+		const char *arg = &name.str[sizeof("focus-window")];
+		if (arg != NULL) {
+			focus_window_request(atoi(arg));
+		}
+	} else if (match(name.str, "flag-window")) {
+		const char *win = &name.str[sizeof("flag-window")];
+		if (win != NULL) {
+			struct arg arg = { .cli = win2cli(atoi(win)) };
+			flag_window(&arg);
+		}
 	} else if (match(name.str, "make-grid")) {
 		struct arg arg = { .data = 0, };
 		make_grid(&arg);
@@ -6144,16 +5645,6 @@ static void handle_user_request(int fd)
 
 		list_walk(cur, &screens) {
 			redraw_panel(list2screen(cur), NULL, 1);
-		}
-	} else if (match(name.str, "update-dock")) {
-		char *arg = &name.str[sizeof("update-dock")];
-
-		if (arg) {
-			char *msg;
-			pid_t pid = strtol(arg, &msg, 10);
-
-			if (pid && msg && *msg == ' ' && strlen(msg) > 1)
-				update_dock(pid, ++msg);
 		}
 	}
 
@@ -6186,93 +5677,17 @@ static bool match_area(struct screen *scr, enum panel_area area, int16_t x)
 
 static void prepare_motion(struct client *cli)
 {
+	if (cli == NULL) {
+		return;
+	}
+
 	cli->flags |= CLI_FLG_MOVE;
-	hide_toolbar();
 	raise_window(cli->win);
 	center_pointer(cli);
 	init_motion(cli->win);
 	raise_all_panels();
 	redraw_panel(cli->scr, NULL, 0);
 	xcb_flush(dpy);
-	ignore_panel = 1;
-}
-
-static void toolbar_button_press(void)
-{
-	struct screen *scr;
-	struct screen *tmp;
-	struct arg arg;
-
-	if (!focused_item) {
-		hide_toolbar();
-		return;
-	}
-
-	arg.cli = toolbar.cli;
-	arg.kmap = NULL;
-
-	if (focused_item->str == (const char *) BTN_CLOSE) {
-		if (toolbar.cli)
-			close_window(toolbar.cli->win);
-	} else if (focused_item->str == (const char *) BTN_LEFT) {
-		arg.cli->pos = WIN_POS_LEFT_FILL;
-		place_window(&arg);
-	} else if (focused_item->str == (const char *) BTN_RIGHT) {
-		arg.cli->pos = WIN_POS_RIGHT_FILL;
-		place_window(&arg);
-	} else if (focused_item->str == (const char *) BTN_TOP) {
-		arg.cli->pos = WIN_POS_TOP_FILL;
-		place_window(&arg);
-	} else if (focused_item->str == (const char *) BTN_BOTTOM) {
-		arg.cli->pos = WIN_POS_BOTTOM_FILL;
-		place_window(&arg);
-	} else if (focused_item->str == (const char *) BTN_CENTER) {
-		arg.cli->pos = WIN_POS_CENTER;
-		place_window(&arg);
-	} else if (focused_item->str == (const char *) BTN_EXPAND) {
-		arg.cli->pos = WIN_POS_FILL;
-		place_window(&arg);
-	} else if (focused_item->str == (const char *) BTN_RETAG) {
-		retag_cli = toolbar.cli;
-	} else if (focused_item->str == (const char *) BTN_PIN) {
-		pin_window(&arg);
-	} else if (focused_item->str == (const char *) BTN_FLAG) {
-		if (toolbar.cli &&
-		    (!curscr->tag->anchor ||
-		    curscr->tag->anchor != toolbar.cli)) {
-			curscr->tag->anchor = toolbar.cli;
-			curscr->tag->anchor->div = 1;
-			focused_item->flags |= ITEM_FLG_LOCKED;
-			arg.cli = curscr->tag->anchor;
-			arg.cli->pos = WIN_POS_LEFT_FILL;
-			place_window(&arg);
-		} else {
-			curscr->tag->anchor = NULL;
-			focused_item->flags &= ~ITEM_FLG_LOCKED;
-			recalc_space(curscr, 0);
-		}
-	} else if (focused_item->str == (const char *) BTN_MOVE) {
-		toolbar_pressed = 1; /* client window handles button release */
-		prepare_motion(arg.cli);
-		return; /* special case */
-	} else if (focused_item->str == (const char *) BTN_MOUSE) {
-		retag_cli = NULL;
-	} else if (focused_item->str == (const char *) BTN_HMD) {
-		if ((scr = find_hmd_screen()) != NULL) {
-			if (arg.cli->scr != scr) {
-				tmp = curscr;
-				curscr = scr;
-				do_retag(curscr->tag, arg.cli);
-				arg.cli->pos = WIN_POS_FILL;
-				place_window(&arg);
-				xcb_map_window_checked(dpy, arg.cli->win);
-				focus_screen(0);
-				curscr = tmp;
-			}
-		}
-	}
-
-	hide_toolbar();
 }
 
 static bool match_screen(xcb_button_press_event_t *e, struct screen *scr)
@@ -6301,7 +5716,6 @@ static void panel_button_press(xcb_button_press_event_t *e)
 {
 	struct list_head *cur;
 
-	motion_cli = NULL;
 	list_walk(cur, &screens) {
 		struct screen *scr = list2screen(cur);
 		if (match_screen(e, scr)) {
@@ -6314,50 +5728,50 @@ static void handle_button_release(xcb_button_release_event_t *e)
 {
 	struct client *cli;
 
-	if (toolbar_pressed) {
-		toolbar_pressed = 0; /* release toolbar press */
-		return;
-	} else if (e->event == rootscr->root && motion_cli &&
-		   e->child == motion_cli->win) {
-			motion_cli->flags &= ~CLI_FLG_MOVE;
-			ignore_panel = 0;
-	} else if (e->event == toolbox.win || e->child == toolbox.win) {
-		if (e->time - toolbox_time < TAG_LONG_PRESS) {
-			struct arg arg = { .cli = toolbox.cli, };
-			show_toolbar(&arg);
-		} else if (toolbox.cli) {
-			prepare_motion(toolbox.cli);
-		}
+	te("XCB_BUTTON_RELEASE: pos %d,%d, event %#x, child %#x\n",
+		e->root_x, e->root_y, e->event, e->child);
 
-		return;
+	if (motion_menu) {
+		motion_menu = false;
+	} else {
+		if (motion) {
+			motion = false;
+			xcb_ungrab_pointer(dpy, XCB_CURRENT_TIME);
+		}
+	}
+
+	if (toolbox.win != XCB_WINDOW_NONE) {
+		if (e->event == toolbox.win || e->child == toolbox.win) {
+			if (e->time - toolbox_time < TAG_LONG_PRESS) {
+				struct arg arg = { .cli = toolbox.cli, };
+				show_window_menu(&arg);
+			} else if (toolbox.cli) {
+				prepare_motion(toolbox.cli);
+			}
+			return;
+		}
 	}
 
 	cli = win2cli(e->child);
-
-	if (cli && cli->flags & CLI_FLG_MOVE) {
+	if (cli != NULL && cli->flags & CLI_FLG_MOVE) {
 		cli->flags &= ~CLI_FLG_MOVE;
 		return;
 	}
 
 	curscr = coord2scr(e->root_x, e->root_y);
-
 	if (curscr->panel.win == e->event || curscr->panel.win == e->child) {
-		if (match_area(curscr, PANEL_AREA_TAGS, e->root_x)) {
-			dd("panel release time %u\n", e->time - tag_time);
-			if (e->time - tag_time > TAG_LONG_PRESS)
-				ii("panel long press\n");
-			motion_retag(e->event_x, e->event_y);
-		} else if (match_area(curscr, PANEL_AREA_MENU, e->root_x)) {
-			show_menu(); /* show menu on button release otherwise
-					app will fail to grab pointer */
+		if (match_area(curscr, PANEL_AREA_MENU, e->root_x)) {
+			show_main_menu(); // show menu on button release
+					  // otherwise app will fail to grab
+					  // pointer.
 		}
 	} else if (cli && cli->pos) {
-		struct arg arg = { .data = 0, .cli = cli, };
+		struct arg arg = {0};
+
+		arg.scr = get_current_screen();
+		arg.cli = cli;
 		place_window(&arg);
 	}
-
-	if (toolbar.panel.win != e->event && toolbar.panel.win != e->child)
-		toolbar_ungrab_input();
 
 	xcb_flush(dpy);
 }
@@ -6370,11 +5784,15 @@ static void handle_button_press(xcb_button_press_event_t *e)
 	   "child %#x, detail %d\n", e->root, e->root_x, e->root_y, e->event,
 	   e->event_x, e->event_y, e->child, e->detail);
 
-	if (toolbox.win &&
-	    (toolbox.win == e->event || toolbox.win == e->child)) {
-		ii("toolbox press time %u\n", e->time);
-		toolbox_time = e->time;
-		return;
+	if (toolbox.win != XCB_WINDOW_NONE) {
+		if (toolbox.win == e->event || toolbox.win == e->child) {
+			ii("toolbox %#x press time %u\n", toolbox.win, e->time);
+			toolbox_time = e->time;
+			if (toolbox.cli) {
+				raise_window(toolbox.cli->win);
+			}
+			return;
+		}
 	}
 
 	curscr = coord2scr(e->root_x, e->root_y);
@@ -6385,12 +5803,9 @@ static void handle_button_press(xcb_button_press_event_t *e)
 		if (curscr->panel.win == e->event) {
 			panel_button_press(e);
 			return;
-		} else if (toolbar.panel.win == e->event) {
-			toolbar_button_press();
-			return;
-		} else {
-			if ((cli = win2cli(e->child)))
-				center_pointer(cli);
+		} else if ((cli = win2cli(e->child)) != NULL) {
+			raise_window(e->child);
+			center_window_pointer(e->child);
 		}
 		break;
 	case MOUSE_BTN_MID:
@@ -6404,8 +5819,9 @@ static void handle_button_press(xcb_button_press_event_t *e)
 
 	/* pressed with modifier */
 
-	if (e->event != e->root || e->child == XCB_WINDOW_NONE)
+	if (e->event != e->root || e->child == XCB_WINDOW_NONE) {
 		return;
+	}
 
 	/* prepare for motion event */
 
@@ -6419,7 +5835,6 @@ static void handle_button_press(xcb_button_press_event_t *e)
 	raise_panel(curscr);
 
 	/* subscribe to motion events */
-
 	xcb_grab_pointer(dpy, 0, e->root,
 			 XCB_EVENT_MASK_BUTTON_MOTION |
 			 XCB_EVENT_MASK_BUTTON_RELEASE,
@@ -6427,8 +5842,8 @@ static void handle_button_press(xcb_button_press_event_t *e)
 			 e->child, XCB_NONE, XCB_CURRENT_TIME);
 	xcb_flush(dpy);
 
-	motion_cli = NULL;
 	motion_init_x = motion_init_y = 0;
+	motion = true;
 }
 
 static void handle_panel_motion(int16_t x, int16_t y)
@@ -6499,23 +5914,20 @@ static void handle_motion_notify(xcb_motion_notify_event_t *e)
 	te("XCB_MOTION_NOTIFY: root %+d%+d, event %#x %+d%+d, child %#x\n",
 	   e->root_x, e->root_y, e->event, e->event_x, e->event_y, e->child);
 
-	if (e->event == toolbar.panel.win) {
-		focus_toolbar_items(e->event_x, e->event_y);
-		return;
-	} else if (e->child == toolbox.win) {
+	motion_menu = false;
+	if (toolbox.win != XCB_WINDOW_NONE && e->child == toolbox.win) {
 		return;
 	}
 
-	curscr = coord2scr(e->root_x, e->root_y);
-
-	if (!curscr)
+	if ((curscr = coord2scr(e->root_x, e->root_y)) == NULL) {
 		return;
+	}
 
 	trace_screen_metrics(curscr);
 	cli = win2cli(e->child); /* window is being moved so search in global list */
 
 	if (cli && cli->flags & CLI_FLG_PANEL) {
-		ww("win %#x is not moveable\n", cli->win);
+		dd("win %#x is not moveable\n", cli->win);
 		return;
 	} else if (curscr && curscr->panel.win == e->child) {
 		/* panel window is a child in motion with modifier key */
@@ -6537,21 +5949,13 @@ static void handle_motion_notify(xcb_motion_notify_event_t *e)
 	if (!motion_init_y)
 		motion_init_y = cli->y;
 
-	if (!hintbox_pos_)
-		hide_toolbox();
-
-	if (motion_cli && !(motion_cli->flags & CLI_FLG_MOVE))
-		motion_cli = NULL;
-	else
-		motion_cli = cli;
-
 	cli->x = e->root_x - cli->w / 2 - BORDER_WIDTH;
 	cli->y = e->root_y - cli->h / 2 - BORDER_WIDTH;
 
 	mask = XCB_CONFIG_WINDOW_X | XCB_CONFIG_WINDOW_Y;
 	val[0] = cli->x;
 	val[1] = cli->y;
-	xcb_configure_window_checked(dpy, cli->win, mask, val);
+	xcb_configure_window(dpy, cli->win, mask, val);
 	cli->ts = time_us();
 
 	if (cli->scr != curscr && !(cli->flags & CLI_FLG_DOCK)) { /* retag */
@@ -6564,47 +5968,7 @@ static void handle_motion_notify(xcb_motion_notify_event_t *e)
 		store_client(cli, 0);
 	}
 
-	show_hintbox(cli->pos);
 	xcb_flush(dpy);
-}
-
-static void toolbar_key_press(xcb_key_press_event_t *e)
-{
-	uint8_t flg;
-	struct toolbar_item *cur;
-	struct toolbar_item *end;
-
-	if (toolbar.kclose == e->detail) {
-		hide_toolbar();
-		return;
-	} else if (toolbar.kenter == e->detail) {
-		toolbar_button_press();
-		return;
-	}
-
-	cur = focused_item;
-	end = toolbar_items + ARRAY_SIZE(toolbar_items);
-
-	if (!focused_item)
-		focused_item = toolbar_items;
-
-	if (toolbar.knext == e->detail) {
-		if (++focused_item == end)
-			focused_item = toolbar_items;
-	} else if (toolbar.kprev == e->detail) {
-		if ((--focused_item) + 1 == toolbar_items)
-			focused_item = end - 1;
-	}
-
-	if (cur)
-		draw_toolbar_text(cur, ITEM_FLG_NORMAL);
-
-	if (focused_item->str == (const char *) BTN_CLOSE)
-		flg = ITEM_FLG_ALERT;
-	else
-		flg = ITEM_FLG_FOCUSED;
-
-	draw_toolbar_text(focused_item, flg);
 }
 
 static void handle_key_release(xcb_key_release_event_t *e)
@@ -6624,18 +5988,13 @@ static void handle_key_press(xcb_key_press_event_t *e)
 {
 	struct list_head *cur;
 
-	if (toolbar.panel.win &&
-	    (e->event == toolbar.panel.win || e->child == toolbar.panel.win)) {
-		toolbar_key_press(e);
-		return;
-	}
-
-	tt("screen %d, event %#x, child %#x, key %#x, state %#x, pos %d,%d\n",
+	te("screen %d, event %#x, child %#x, key %#x, state %#x, pos %d,%d\n",
 	   curscr->id, e->event, e->child,
 	   e->detail, e->state, e->root_x, e->root_y);
 
-	if (e->event == rootscr->root)
+	if (e->event == rootscr->root) {
 		e->event = e->child;
+	}
 
 	list_walk(cur, &keymap) {
 		struct keymap *kmap = list2keymap(cur);
@@ -6647,62 +6006,88 @@ static void handle_key_press(xcb_key_press_event_t *e)
 				.cli = win2cli(e->event),
 			};
 
-			curscr = coord2scr(e->root_x, e->root_y);
-			if (kmap->action == retag_client)
-				curscr->flags |= SCR_FLG_CLIENT_RETAG;
+			update_current_window_var(e->event);
 
+			curscr = coord2scr(e->root_x, e->root_y);
+			if (kmap->action == retag_client) {
+				curscr->flags |= SCR_FLG_CLIENT_RETAG;
+			} else if (kmap->action == show_window_menu) {
+				raise_window(e->event);
+				focus_window(e->event);
+			}
+
+			arg.scr = curscr;
 			kmap->action(&arg);
 			return;
 		}
 	}
 }
 
+static inline const char *visibilty_state_str(uint8_t state)
+{
+	switch (state) {
+	case XCB_VISIBILITY_UNOBSCURED:
+		return "XCB_VISIBILITY_UNOBSCURED";
+	case XCB_VISIBILITY_PARTIALLY_OBSCURED:
+		return "XCB_VISIBILITY_PARTIALLY_OBSCURED";
+	case XCB_VISIBILITY_FULLY_OBSCURED:
+		return "XCB_VISIBILITY_FULLY_OBSCURED";
+	default:
+		return "UNKNOWN_XCB_VISIBILITY_STATE";
+	}
+}
+
 static void handle_visibility(xcb_visibility_notify_event_t *e)
 {
-	if (toolbar.panel.win == e->window) {
-		draw_toolbar();
-	} else if (!ignore_panel) {
-		struct list_head *cur;
+	struct list_head *cur;
 
-		list_walk(cur, &screens) {
-			struct screen *scr = list2screen(cur);
-
-			if (scr->panel.win != e->window) {
-				continue;
-			} else if (scr->panel.visibility_state != e->state) {
+	list_walk(cur, &screens) {
+		struct screen *scr = list2screen(cur);
+		if (scr->panel.win == e->window) {
+			dd("panel visibility: %s\n",
+				visibilty_state_str(e->state));
+			if (scr->panel.visibility_state != e->state) {
 				scr->panel.refresh = 1;
+				scr->panel.visibility_state = e->state;
 			}
 
-			scr->panel.visibility_state = e->state;
+			if (e->state == XCB_VISIBILITY_UNOBSCURED) {
+				return;
+			}
 			break;
 		}
+	}
+
+	if (toolbox.win != XCB_WINDOW_NONE && toolbox.win == e->window) {
+		ii("toolbox visibility: %s\n", visibilty_state_str(e->state));
+	}
+
+	// Keep unmanaged windows on top.
+	if (win2cli(e->window) == NULL) {
+		raise_window(e->window);
+		focus_window(e->window);
 	}
 }
 
 static void handle_exposure(xcb_expose_event_t *e)
 {
-	if (toolbar.panel.win == e->window) {
-		draw_toolbar();
-	} else {
-		struct list_head *cur;
+	struct list_head *cur;
 
-		list_walk(cur, &screens) {
-			struct screen *scr = list2screen(cur);
+	list_walk(cur, &screens) {
+		struct screen *scr = list2screen(cur);
 
-			if (scr->panel.win != e->window) {
-				continue;
-			} else if (scr->panel.refresh) {
-				struct client *cli = pointer2cli();
-				if (cli) {
-					unfocus_clients(scr->tag);
-					focus_window(cli->win);
-				}
-
-				redraw_panel(scr, front_client(scr->tag), 0);
-				scr->panel.refresh = 0;
+		if (scr->panel.win != e->window) {
+			continue;
+		} else if (scr->panel.refresh) {
+			struct client *cli = pointer2cli();
+			if (cli) {
+				focus_client(cli);
 			}
-			break;
+
+			redraw_panel(scr, front_client(scr->tag), 0);
+			scr->panel.refresh = 0;
 		}
+		break;
 	}
 }
 
@@ -6731,32 +6116,61 @@ static void handle_unmap_notify(xcb_unmap_notify_event_t *e)
 	}
 }
 
+static void handle_focus_in_notify(xcb_focus_in_event_t *e)
+{
+	if (toolbox.win != XCB_WINDOW_NONE && e->event == toolbox.win) {
+		return;
+	}
+
+	// NOTE: do whatever here but do not try to focus window here beause it
+	// will create recursive focus in event.
+}
+
+static void handle_focus_out_notify(xcb_focus_out_event_t *e)
+{
+	if (toolbox.win != XCB_WINDOW_NONE && e->event == toolbox.win) {
+		return;
+	}
+
+	unfocus_window(e->event);
+}
+
 static void handle_enter_notify(xcb_enter_notify_event_t *e)
 {
 	struct client *cli;
 
-	if (e->event == toolbox.win) {
-		return;
-	} else if (e->event == toolbar.panel.win) {
-		focus_window(e->event);
-		toolbar_grab_input();
-		xcb_flush(dpy);
+	te("XCB_ENTER_NOTIFY: root %#x, event %#x, child %#x\n", e->root,
+		e->event, e->child);
+	te("detail %#x, state %#x, mode %#x\n", e->detail, e->state, e->mode);
+	te("at root %d,%d event %d,%d\n", e->root_x, e->root_y, e->event_x,
+		e->event_y);
+
+	if (toolbox.win != XCB_WINDOW_NONE && e->event == toolbox.win) {
 		return;
 	} else if (curscr && curscr->panel.win == e->event) {
 		return;
 	} else if (!(cli = pointer2cli())) {
 		if (!(cli = win2cli(e->event))) {
-			ww("enter unmanaged window %#x\n", e->event);
+			uint8_t color_idx = get_window_bc(e->event);
+
+			dd("enter unmanaged window %#x\n", e->event);
+			focus_window(e->event);
+			if (color_idx == 0) {
+				border_color(e->event, get_color(POPUP_BC));
+			} else {
+				border_color(e->event, get_color(color_idx));
+			}
+			xcb_flush(dpy);
 			return;
 		}
 	}
 
-	if (e->mode == MOD)
+	if (e->mode == MOD) {
 		raise_window(e->event);
+	}
 
 	show_toolbox(cli);
-	unfocus_clients(curscr->tag);
-	focus_window(cli->win);
+	focus_client(cli);
 	xcb_flush(dpy);
 }
 
@@ -6764,8 +6178,9 @@ static void handle_leave_notify(xcb_leave_notify_event_t *e)
 {
 	struct client *cli;
 
-	if (e->event == toolbox.win)
+	if (toolbox.win != XCB_WINDOW_NONE && e->event == toolbox.win) {
 		return;
+	}
 
 	if ((cli = win2cli(e->event)) && cli->flags & CLI_FLG_POPUP) {
 		close_client(&cli);
@@ -6877,13 +6292,12 @@ static void handle_configure_notify(xcb_configure_notify_event_t *e)
 			root_w = e->width;
 			root_h = e->height;
 			shutdown = true;
-			ii("--> default screen wh (%u, %u)\n", defscr->w, defscr->h);
-			ii("--> root size changed wh (%u, %u)\n", e->width, e->height);
+			ii("default screen wh (%u, %u)\n", defscr->w,
+				defscr->h);
+			ii("root size changed wh (%u, %u)\n", e->width,
+				e->height);
 			store_current_tag(time(NULL));
 		}
-	} else if (e->window != rootscr->root && e->border_width) {
-		border_width(e->window, BORDER_WIDTH);
-		xcb_flush(dpy);
 	}
 }
 
@@ -6938,6 +6352,9 @@ static void handle_client_message(xcb_client_message_event_t *e)
 		   e->data.data32[1] == SYSTEM_TRAY_REQUEST_DOCK) {
 		tray_add(e->data.data32[2]);
 	} else if (e->type == a_active_win && e->format == 32) {
+		if (e->window == toolbox.win) {
+			ii("---> HANDLE TOOLBOX %#x\n", toolbox.win);
+		}
 		arg.cli = win2cli(e->window);
 
 		if (!arg.cli || (arg.cli->flags & CLI_FLG_DOCK))
@@ -7049,10 +6466,17 @@ static void handle_configure_request(xcb_configure_request_event_t *e)
 		mask |= XCB_CONFIG_WINDOW_HEIGHT;
 	}
 	if (e->value_mask & XCB_CONFIG_WINDOW_BORDER_WIDTH) {
-		if (e->border_width > 1)
+		uint8_t color_idx = e->border_width >> 8;
+		if (color_idx > 0) {
+			set_window_bc(e->window, color_idx);
 			val[i++] = BORDER_WIDTH;
-		else
+		}
+
+		if (e->border_width > 1) {
+			val[i++] = BORDER_WIDTH;
+		} else {
 			val[i++] = e->border_width;
+		}
 		mask |= XCB_CONFIG_WINDOW_BORDER_WIDTH;
 	}
 	if (e->value_mask & XCB_CONFIG_WINDOW_SIBLING) {
@@ -7076,7 +6500,7 @@ static void handle_configure_request(xcb_configure_request_event_t *e)
 	   e->window,
 	   e->width, e->height, e->x, e->y,
 	   w, h, x, y);
-	xcb_configure_window_checked(dpy, e->window, mask, val);
+	xcb_configure_window(dpy, e->window, mask, val);
 	xcb_flush(dpy);
 }
 
@@ -7115,11 +6539,6 @@ static int handle_events(void)
 		handle_button_press((xcb_button_press_event_t *) e);
 		break;
 	case XCB_BUTTON_RELEASE:
-		te("XCB_BUTTON_RELEASE: pos %d,%d, event %#x, child %#x\n",
-		   ((xcb_button_press_event_t *) e)->root_x,
-		   ((xcb_button_press_event_t *) e)->root_y,
-		   ((xcb_button_press_event_t *) e)->event,
-		   ((xcb_button_press_event_t *) e)->child);
 		handle_button_release((xcb_button_release_event_t *) e);
 		break;
 	case XCB_MOTION_NOTIFY:
@@ -7138,19 +6557,6 @@ static int handle_events(void)
 		del_window(((xcb_destroy_notify_event_t *) e)->window);
 		break;
 	case XCB_ENTER_NOTIFY:
-		te("XCB_ENTER_NOTIFY: root %#x, event %#x, child %#x\n",
-		   ((xcb_enter_notify_event_t *) e)->root,
-		   ((xcb_enter_notify_event_t *) e)->event,
-		   ((xcb_enter_notify_event_t *) e)->child);
-		te("detail %#x, state %#x, mode %#x\n",
-		   ((xcb_enter_notify_event_t *) e)->detail,
-		   ((xcb_enter_notify_event_t *) e)->state,
-		   ((xcb_enter_notify_event_t *) e)->mode);
-		te("at root %d,%d event %d,%d\n",
-		   ((xcb_enter_notify_event_t *) e)->root_x,
-		   ((xcb_enter_notify_event_t *) e)->root_y,
-		   ((xcb_enter_notify_event_t *) e)->event_x,
-		   ((xcb_enter_notify_event_t *) e)->event_y);
 		handle_enter_notify((xcb_enter_notify_event_t *) e);
 		break;
 	case XCB_LEAVE_NOTIFY:
@@ -7217,6 +6623,12 @@ static int handle_events(void)
 		   ((xcb_configure_notify_event_t *) e)->above_sibling);
 		handle_configure_notify((xcb_configure_notify_event_t *) e);
 		break;
+	case XCB_FOCUS_OUT:
+		handle_focus_out_notify((xcb_focus_out_event_t *) e);
+		break;
+	case XCB_FOCUS_IN:
+		handle_focus_in_notify((xcb_focus_in_event_t *) e);
+		break;
 	default:
 		te("unhandled event type %d\n", type);
 		break;
@@ -7258,7 +6670,8 @@ static void init_keys_def(void)
 			continue;
 		}
 
-		tt("map %s to %s\n", kmap->actname, kmap->keyname);
+		ii("map '%s' to '%s' kmap %p\n", kmap->actname, kmap->keyname,
+			kmap);
 		list_add(&keymap, &kmap->head);
 
 		tmp = strlen(kmap->actname);
@@ -7337,6 +6750,8 @@ static void init_rootwin(void)
 	a_hidden = atom_by_name("_NET_WM_STATE_HIDDEN");
 	a_usertime = atom_by_name("_NET_WM_USER_TIME");
 	a_ping = atom_by_name("_NET_WM_PING");
+	a_fwm_window_bc = make_atom("FWM_WINDOW_BC");	
+	a_fwm_window_flags = make_atom("FWM_WINDOW_FLAGS");	
 
 	xcb_delete_property(dpy, win, a_supported);
 	support_atom(&a_active_win);
@@ -7370,6 +6785,13 @@ static void init_homedir(void)
 
 	if (mkdir("colors", mode) < 0 && errno != EEXIST)
 		ee("mkdir(%scolors) failed\n", homedir);
+
+	if (mkdir(FWM_SHARED_DIR, mode) < 0 && errno != EEXIST) {
+		ee("mkdir(" FWM_SHARED_DIR ") failed\n");
+	} else {
+		setenv("FWM_ENV", FWM_SHARED_DIR, 1);
+		setenv("FWM_CTL", FWM_SHARED_DIR "/.control", 1);
+	}
 }
 
 enum fdtypes {
@@ -7382,7 +6804,7 @@ static int open_control(int fd)
 {
 	char path[MAX_PATH];
 
-	snprintf(path, sizeof(path), "%s/.control:%u", homedir, disp);
+	snprintf(path, sizeof(path), FWM_SHARED_DIR "/.control");
 	dd("open control %s\n", path);
 	return open_fifo(path, fd);
 }
@@ -7419,6 +6841,7 @@ static uint8_t getdisplay(void)
 
 int main()
 {
+	struct sigaction sa = {0};
 	struct pollfd pfds[FD_MAX];
 	const char *logfile;
 
@@ -7445,6 +6868,16 @@ int main()
 		time_t t = time(NULL);
 		ii("logfile %s, session %s", logfile, asctime(localtime(&t)));
 	}
+
+	sa.sa_handler = crash_handler;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = SA_RESETHAND;
+
+	sigaction(SIGSEGV, &sa, NULL);
+	sigaction(SIGABRT, &sa, NULL);
+	sigaction(SIGBUS, &sa, NULL);
+	sigaction(SIGILL, &sa, NULL);
+	sigaction(SIGFPE, &sa, NULL);
 
 	init_homedir();
 

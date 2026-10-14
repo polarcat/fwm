@@ -1,8 +1,0 @@
-#!/bin/sh
-
-. $FWM_HOME/lib/menu-utils
-
-normbg
-normfg
-
-startdock display-dock  $normbg_ $normfg_ display-menu
