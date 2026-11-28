@@ -1800,8 +1800,9 @@ static void raise_panel(struct screen *scr)
 	if (scr && scr->panel.win) {
 		raise_window(scr->panel.win);
 
-		list_walk(cur, &scr->dock)
+		list_walk(cur, &scr->dock) {
 			raise_window((list2cli(cur))->win);
+		}
 	}
 }
 
@@ -2588,8 +2589,9 @@ static uint32_t dock_window(char *path, const char *name, uint8_t len)
 {
 	struct list_head *cur;
 
-	if (!name[0] || !len)
+	if (name[0] == '\0' || !len) {
 		return 0;
+	}
 
 	list_walk(cur, &screens) {
 		uint32_t flags;
@@ -3600,10 +3602,11 @@ static void arrange_dock(struct screen *scr)
 			continue;
 		}
 
-		if (cli->flags & CLI_FLG_LANCHOR)
+		if (cli->flags & CLI_FLG_LANCHOR) {
 			lanchor = cli;
-		else if (cli->flags & CLI_FLG_RANCHOR)
+		} else if (cli->flags & CLI_FLG_RANCHOR) {
 			ranchor = cli;
+		}
 	}
 
 	if (lanchor) {
@@ -3651,10 +3654,11 @@ static void add_dock(struct client *cli, uint8_t bw)
 
 	cli->scr = defscr;
 
-	if (cli->flags & CLI_FLG_LDOCK)
+	if (cli->flags & CLI_FLG_LDOCK) {
 		list_add(&cli->scr->dock, &cli->head);
-	else
+	} else {
 		list_top(&cli->scr->dock, &cli->head);
+	}
 
 	list_add(&clients, &cli->list);
 
@@ -3662,18 +3666,20 @@ static void add_dock(struct client *cli, uint8_t bw)
 
 	h = panel_height - ITEM_V_MARGIN * 2 - bw * 2;
 
-	if (cli->flags & CLI_FLG_TRAY)
+	if (cli->flags & CLI_FLG_TRAY) {
 		cli->w = h;
-	else if (cli->h > panel_height) /* adjust width and height */
+	} else if (cli->h > panel_height) { /* adjust width and height */
 		cli->w = panel_height + panel_height / 3;
+	}
 	/* else: client respects panel height so respect client's width
 	 * in return; this allows to dock e.g. xclock application
 	 */
 
 	cli->h = h;
 
-	if (cli->flags & CLI_FLG_TRAY)
+	if (cli->flags & CLI_FLG_TRAY) {
 		window_state(cli->win, XCB_ICCCM_WM_STATE_NORMAL);
+	}
 
 	if (bw > 0) { /* adjust width if client desires to have a border */
 		border_width(cli->win, BORDER_WIDTH);
@@ -6511,6 +6517,244 @@ static void handle_randr_notify(xcb_randr_screen_change_notify_event_t *e)
 	   e->mwidth, e->mheight);
 }
 
+static bool randr_dirty_; /* outputs or CRTCs changed since last refresh */
+
+static xcb_randr_mode_info_t *find_mode(
+ xcb_randr_get_screen_resources_current_reply_t *r, xcb_randr_mode_t id)
+{
+	xcb_randr_mode_info_t *modes;
+	int len;
+	int i;
+
+	modes = xcb_randr_get_screen_resources_current_modes(r);
+	len = xcb_randr_get_screen_resources_current_modes_length(r);
+	for (i = 0; i < len; i++) {
+		if (modes[i].id == id) {
+			return &modes[i];
+		}
+	}
+
+	return NULL;
+}
+
+/* Grows the root window to hold w x h if it is smaller. */
+static bool fit_root(uint16_t w, uint16_t h)
+{
+	xcb_get_geometry_cookie_t gc;
+	xcb_get_geometry_reply_t *g;
+	xcb_void_cookie_t c;
+	xcb_generic_error_t *err;
+	uint16_t rw;
+	uint16_t rh;
+
+	gc = xcb_get_geometry(dpy, rootscr->root);
+	if (!(g = xcb_get_geometry_reply(dpy, gc, NULL))) {
+		return false;
+	}
+
+	rw = g->width > w ? g->width : w;
+	rh = g->height > h ? g->height : h;
+	if (rw == g->width && rh == g->height) {
+		free(g);
+		return true;
+	}
+	free(g);
+
+	c = xcb_randr_set_screen_size_checked(dpy, rootscr->root, rw, rh,
+					      rw * 25.4f / 96, rh * 25.4f / 96);
+	if ((err = xcb_request_check(dpy, c))) {
+		ww("failed to grow root to %ux%u\n", rw, rh);
+		free(err);
+		return false;
+	}
+
+	ii("root grown to %ux%u\n", rw, rh);
+	return true;
+}
+
+/* Puts a connected output whose CRTC runs a mode the output no longer
+ * offers (glasses switched to another resolution, say) on its preferred
+ * mode, as xrandr --auto does; true if it did. */
+static bool fix_output_mode(xcb_randr_get_screen_resources_current_reply_t *r,
+ xcb_randr_output_t handle)
+{
+	xcb_randr_get_output_info_cookie_t oc;
+	xcb_randr_get_output_info_reply_t *info;
+	xcb_randr_get_crtc_info_cookie_t cc;
+	xcb_randr_get_crtc_info_reply_t *crtc = NULL;
+	xcb_randr_set_crtc_config_cookie_t sc;
+	xcb_randr_set_crtc_config_reply_t *set;
+	xcb_randr_mode_t *modes;
+	xcb_randr_mode_info_t *mode;
+	bool changed = false;
+	int i;
+
+	oc = xcb_randr_get_output_info(dpy, handle, r->config_timestamp);
+	if (!(info = xcb_randr_get_output_info_reply(dpy, oc, NULL))) {
+		return false;
+	}
+
+	if (info->connection != XCB_RANDR_CONNECTION_CONNECTED ||
+	    info->crtc == XCB_NONE || info->num_modes == 0) {
+		goto out;
+	}
+
+	cc = xcb_randr_get_crtc_info(dpy, info->crtc, r->config_timestamp);
+	crtc = xcb_randr_get_crtc_info_reply(dpy, cc, NULL);
+	if (!crtc || crtc->mode == XCB_NONE) {
+		goto out;
+	}
+
+	modes = xcb_randr_get_output_info_modes(info);
+	for (i = 0; i < info->num_modes; i++) {
+		if (modes[i] == crtc->mode) {
+			goto out; /* still offered */
+		}
+	}
+
+	/* the preferred modes come first */
+	if (!(mode = find_mode(r, modes[0]))) {
+		goto out;
+	}
+
+	if (!fit_root(crtc->x + mode->width, crtc->y + mode->height)) {
+		goto out;
+	}
+
+	sc = xcb_randr_set_crtc_config(dpy, info->crtc, XCB_CURRENT_TIME,
+		r->config_timestamp, crtc->x, crtc->y, modes[0], crtc->rotation,
+		xcb_randr_get_crtc_info_outputs_length(crtc),
+		xcb_randr_get_crtc_info_outputs(crtc));
+	set = xcb_randr_set_crtc_config_reply(dpy, sc, NULL);
+	if (set && set->status == XCB_RANDR_SET_CONFIG_SUCCESS) {
+		ii("crtc %#x set to %ux%u, the mode it ran went away\n",
+		   info->crtc, mode->width, mode->height);
+		changed = true;
+	} else {
+		ww("crtc %#x: failed to set %ux%u\n", info->crtc, mode->width,
+		   mode->height);
+	}
+	free(set);
+
+out:
+	free(crtc);
+	free(info);
+	return changed;
+}
+
+// Fits a screen, its panel and its windows to its CRTC's geometry.
+//
+static void fit_screen(struct screen *scr, xcb_randr_get_crtc_info_reply_t *crtc)
+{
+	struct list_head *cur;
+	struct arg arg = {0};
+	uint16_t bar = 0;
+
+	if (scr->panel.win != XCB_WINDOW_NONE) {
+		bar = panel_height + PANEL_SCREEN_GAP;
+	}
+
+#define match_crtc() (\
+	scr->x == crtc->x\
+	&& scr->y == crtc->y\
+	&& scr->w == crtc->width\
+	&& scr->h + bar == crtc->height\
+	)
+
+	if (crtc->width == 0 || crtc->height <= bar || match_crtc()) {
+		return;
+	}
+
+#undef match_crtc
+
+	scr->x = crtc->x;
+	scr->y = crtc->y;
+	scr->w = crtc->width;
+	scr->h = crtc->height - bar;
+	scr->top = scr->y;
+	if (bar && panel_top) {
+		scr->panel.y = scr->y;
+		scr->top = scr->y + bar;
+	} else if (bar) {
+		scr->panel.y = scr->y + scr->h;
+	}
+
+	ii("screen %d '%s' now %ux%u%+d%+d\n", scr->id, scr->name, crtc->width,
+		crtc->height, scr->x, scr->y);
+
+	if (bar) {
+		reinit_panel(scr);
+	}
+
+	list_walk(cur, &clients) {
+		struct client *cli = glob2client(cur);
+
+		if (cli->scr != scr) {
+			continue;
+		}
+
+		if ((cli->flags & CLI_FLG_FULLSCREEN) && scr->tag) {
+			arg.scr = scr;
+			arg.cli = cli;
+			place_window(&arg);
+		} else {
+			recalc_client_pos(cli);
+		}
+	}
+}
+
+// Fit each screen to its CRTC after output mode change.
+//
+static void refresh_outputs(void)
+{
+	xcb_randr_get_screen_resources_current_cookie_t c;
+	xcb_randr_get_screen_resources_current_reply_t *r;
+	xcb_randr_get_crtc_info_cookie_t cc;
+	xcb_randr_get_crtc_info_reply_t *crtc;
+	xcb_randr_output_t *outs;
+	struct list_head *cur;
+	bool changed = false;
+	int len;
+	int i;
+
+	c = xcb_randr_get_screen_resources_current(dpy, rootscr->root);
+	r = xcb_randr_get_screen_resources_current_reply(dpy, c, NULL);
+	if (r == NULL) {
+		return;
+	}
+
+	outs = xcb_randr_get_screen_resources_current_outputs(r);
+	len = xcb_randr_get_screen_resources_current_outputs_length(r);
+	for (i = 0; i < len; i++) {
+		if (fix_output_mode(r, outs[i])) {
+			changed = true;
+		}
+	}
+
+	// Output mode has not been fixed check if there is any event generated
+	// by mode change.
+	if (!changed) {
+		list_walk(cur, &screens) {
+			struct screen *scr = list2screen(cur);
+
+			if (scr->crtc == XCB_NONE) {
+				continue;
+			}
+
+			cc = xcb_randr_get_crtc_info(dpy, scr->crtc,
+				r->config_timestamp);
+			crtc = xcb_randr_get_crtc_info_reply(dpy, cc, NULL);
+			if (crtc) {
+				fit_screen(scr, crtc);
+				free(crtc);
+			}
+		}
+	}
+
+	free(r);
+	xcb_flush(dpy);
+}
+
 static int handle_events(void)
 {
 	xcb_generic_event_t *e;
@@ -6639,6 +6883,16 @@ static int handle_events(void)
 		handle_randr_notify((xcb_randr_screen_change_notify_event_t *) e);
 	}
 
+#define randr_notify() (\
+	type - randrbase == XCB_RANDR_SCREEN_CHANGE_NOTIFY\
+	|| type - randrbase == XCB_RANDR_NOTIFY\
+	)
+
+	if (randrbase != 0 && randr_notify()) {
+		randr_dirty_ = true;
+	}
+#undef randr_notify
+
 	free(e);
 	return 1;
 }
@@ -6750,8 +7004,8 @@ static void init_rootwin(void)
 	a_hidden = atom_by_name("_NET_WM_STATE_HIDDEN");
 	a_usertime = atom_by_name("_NET_WM_USER_TIME");
 	a_ping = atom_by_name("_NET_WM_PING");
-	a_fwm_window_bc = make_atom("FWM_WINDOW_BC");	
-	a_fwm_window_flags = make_atom("FWM_WINDOW_FLAGS");	
+	a_fwm_window_bc = make_atom("FWM_WINDOW_BC");
+	a_fwm_window_flags = make_atom("FWM_WINDOW_FLAGS");
 
 	xcb_delete_property(dpy, win, a_supported);
 	support_atom(&a_active_win);
@@ -6813,6 +7067,12 @@ static inline void handle_server_event(struct pollfd *pfd)
 {
 	if (pfd->revents & POLLIN)
 		while (handle_events()) {} /* read all events */
+
+	/* once per batch: RandR sends several events for one change */
+	if (randr_dirty_) {
+		randr_dirty_ = false;
+		refresh_outputs();
+	}
 
 	pfd->revents = 0;
 }
