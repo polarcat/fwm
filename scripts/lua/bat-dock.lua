@@ -1,7 +1,26 @@
 local sys = dofile(os.getenv("FWM_HOME") .. "/scripts/lua/system-lib.lua")
 
 local icon_= ""
-local capacity_prev_ = 0
+
+local function update_status(fd)
+	local path = "/sys/class/power_supply/BAT0/status"
+	local file = io.open(path, "r")
+	if not file then
+		print("Failed to open" .. path)
+		return false
+	end
+
+	local status = file:read("*l")
+	file:close()
+
+	if status == "Not charging" then
+		return false
+	elseif status == "Full" then
+		return false
+	end
+
+	return true
+end
 
 local function update_capacity(fd, fg)
 	local path = "/sys/class/power_supply/BAT0/capacity"
@@ -17,9 +36,7 @@ local function update_capacity(fd, fg)
 	capacity = tonumber(capacity)
 
 	local icon = icon_
-	if capacity == capacity_ then
-		return
-	elseif capacity == 100 then
+	if capacity == 100 then
 		icon = ""
 	elseif capacity >= 75 and capacity < 100 then
 		icon = ""
@@ -30,8 +47,12 @@ local function update_capacity(fd, fg)
 		fg = "0xff0000"
 	end
 
+	local charging = update_status(fd)
+	if not charging then
+		fg = sys.divide_hex(fg, 2)
+	end
+
 	sys.write_fd(fd, icon .. " " .. fg .. " " .. capacity .. "%")
-	capacity_ = capacity
 end
 
 function get_params()

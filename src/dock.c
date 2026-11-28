@@ -428,8 +428,9 @@ static int create_window(void)
 	xcb_map_window(ctx_.dpy, ctx_.win);
 	xcb_flush(ctx_.dpy);
 
-	if (ctx_.text_h < ctx_.h)
+	if (ctx_.text_h < ctx_.h) {
 		ctx_.text_y = (ctx_.h - ctx_.text_h) / 2;
+	}
 
 	dd("win %#x wh (%u %u)\n", ctx_.win, ctx_.w, ctx_.h);
 	return 0;
@@ -479,8 +480,9 @@ static int handle_events(void)
 		show();
 		break;
 	case XCB_KEY_PRESS:
-		if (((xcb_key_press_event_t *)e)->detail == 9)
+		if (((xcb_key_press_event_t *)e)->detail == 9) {
 			ctx_.done = true;
+		}
 		break;
 	case XCB_BUTTON_PRESS:
 		if (ctx_.cmd != NULL && ctx_.cmd[0] != '\0') {
@@ -591,8 +593,9 @@ static uint16_t get_space_width(fontid_t font_id)
 	uint16_t h;
 	struct text *text = create_text();
 
-	if (!text)
+	if (text == NULL) {
 		return ctx_.font_size;
+	}
 
 	set_text_font(text, font_id, ctx_.font_size);
 	set_text_str(text, "=", sizeof("="));
@@ -605,8 +608,9 @@ static uint8_t init_text(struct text_info *text)
 {
 	uint16_t w;
 
-	if (!(text->txt = create_text()))
+	if ((text->txt = create_text()) == NULL) {
 		return 0;
+	}
 
 	set_text_font(text->txt, text->font_id, ctx_.font_size);
 	set_text_pos(text->txt, text->x, 0);
@@ -669,20 +673,25 @@ static int run(int argc, char *argv[])
 	ctx_.fg = 0x808080;
 	ctx_.bg = 0x202020;
 
-	if ((hdpi_str = getenv("FWM_HDPI")))
+	if ((hdpi_str = getenv("FWM_HDPI"))) {
 		ctx_.hdpi = atoi(hdpi_str);
-	if (ctx_.hdpi == 0)
+	}
+	if (ctx_.hdpi == 0) {
 		ctx_.hdpi = DEFAULT_DPI;
+	}
 
-	if ((vdpi_str = getenv("FWM_VDPI")))
+	if ((vdpi_str = getenv("FWM_VDPI"))) {
 		ctx_.vdpi = atoi(vdpi_str);
-	if (ctx_.vdpi == 0)
+	}
+	if (ctx_.vdpi == 0) {
 		ctx_.vdpi = DEFAULT_DPI;
+	}
 
-	if ((font_size_str = getenv("FWM_FONT_SIZE")))
+	if ((font_size_str = getenv("FWM_FONT_SIZE"))) {
 		ctx_.font_size = strtof(font_size_str, NULL);
-	else
+	} else {
 		ctx_.font_size = DEFAULT_FONT_SIZE;
+	}
 
 	ctx_.icon_font = getenv("FWM_ICONS");
 	ctx_.text_font = getenv("FWM_FONT");
@@ -795,8 +804,9 @@ static int run(int argc, char *argv[])
 		if (rc == 0) { /* timeout */
 			/* TODO: some user-defined periodic task */
 		} else if (rc < 0) {
-			if (errno == EINTR)
+			if (errno == EINTR) {
 				continue;
+			}
 			/* something weird happened, but relax and try again */
 			sleep(1);
 			continue;
