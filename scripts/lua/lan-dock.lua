@@ -25,9 +25,9 @@ end
 
 local function update_status(fd, iface)
 	if net.iface_route_present(iface) then
-		sys.write_fd(fd, icon_ .. " " .. fg_norm_)
+		sys.write_fd(fd, icon_ .. "\t" .. fg_norm_)
 	else
-		sys.write_fd(fd, icon_ .. " " .. fg_dim_)
+		sys.write_fd(fd, icon_ .. "\t" .. fg_dim_)
 	end
 end
 

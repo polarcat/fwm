@@ -52,7 +52,7 @@ local function update_capacity(fd, fg)
 		fg = sys.divide_hex(fg, 2)
 	end
 
-	sys.write_fd(fd, icon .. " " .. fg .. " " .. capacity .. "%")
+	sys.write_fd(fd, icon .. "\t" .. fg .. "\t" .. capacity .. "%")
 end
 
 function get_params()
