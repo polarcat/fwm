@@ -9,6 +9,7 @@ fwm-clock
 fwm-cpumon
 fwm-menu
 fwm-dock
+fwm-xkb
 udevadm
 "
 
@@ -23,6 +24,7 @@ sound-dock.lua
 usb-dock.lua
 display-dock.lua
 cpu-dock.lua
+xkb-dock.lua
 claude-dock.lua
 "
 
