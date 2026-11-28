@@ -21,7 +21,7 @@ function start(path)
 	spawn("fwm-cpumon -n cpu-dock"
 		.. " -bg " .. sys.get_color("normal-bg")
 		.. " -fg " .. sys.get_color("normal-fg")
-		.. " -bw 1 "
+		.. " -bw 0 "
 		.. " -f 60"
 		.. " -i 60"
 		)

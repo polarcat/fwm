@@ -21,7 +21,7 @@ function start(fd)
 	local fg_norm = sys.get_color("normal-fg")
 	local fg_dim = sys.divide_hex(fg_norm, 2)
 
-	sys.write_fd(fd, icon_ .. " " .. fg_dim)
+	sys.write_fd(fd, icon_ .. "\t" .. fg_dim)
 
 	local pipe = io.popen("udevadm monitor", "r")
 	if not pipe then
@@ -31,9 +31,9 @@ function start(fd)
 
 	for msg in pipe:lines() do
 		if msg:match("^.*add.*usb.*") then
-			sys.write_fd(fd, icon_ .. " " .. fg_norm)
+			sys.write_fd(fd, icon_ .. "\t" .. fg_norm)
 		elseif msg:match("^.*remove.*usb.*") then
-			sys.write_fd(fd, icon_ .. " " .. fg_dim)
+			sys.write_fd(fd, icon_ .. "\t" .. fg_dim)
 		end
 	end
 

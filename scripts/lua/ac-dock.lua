@@ -14,9 +14,9 @@ local function update_status(fd, fg_norm, fg_dim)
 	file:close()
 
 	if status:gsub("%s+", "") == "1" then
-		sys.write_fd(fd, icon_ .. " " .. fg_norm)
+		sys.write_fd(fd, icon_ .. "\t" .. fg_norm)
 	else
-		sys.write_fd(fd, icon_ .. " " .. fg_dim)
+		sys.write_fd(fd, icon_ .. "\t" .. fg_dim)
 	end
 end
 

@@ -100,8 +100,10 @@ static void show(void)
 
 	clear();
 
-	if (icon_.str && update_text(&icon_)) {
+	if (icon_.len > 0 && update_text(&icon_)) {
 		draw_text_xcb(&xcb, icon_.txt);
+	} else if (icon_.len == 0) {
+		text_.x = 0;
 	}
 
 	if (text_.len > 0 && update_text(&text_)) {
@@ -536,7 +538,7 @@ static void handle_user_request(int fd)
 		if (*ptr == '\n') {
 			*ptr = '\0';
 			break;
-		} else if (*ptr == ' ') {
+		} else if (*ptr == '\t') {
 			*ptr = '\0';
 			msg[++i] = ptr + 1;
 		}
@@ -740,7 +742,7 @@ static int run(int argc, char *argv[])
 		text_.len = strlen(text_.str);
 	}
 
-	if (icon_.str) {
+	if (icon_.len > 0) {
 		icon_.font_id = open_font(ctx_.icon_font, ctx_.hdpi, ctx_.vdpi);
 		if (invalid_font_id(icon_.font_id)) {
 			return EXIT_FAILURE;
@@ -757,7 +759,7 @@ static int run(int argc, char *argv[])
 			return EXIT_FAILURE;
 		} else if (!init_text(&text_)) {
 			return EXIT_FAILURE;
-		} else if (icon_.str) {
+		} else if (icon_.len > 0) {
 			uint8_t space = get_space_width(text_.font_id);
 			text_.x += space;
 			ctx_.w += space;
