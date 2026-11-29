@@ -3136,6 +3136,7 @@ static void place_window(struct arg *arg)
 		arg->cli->flags |= CLI_FLG_FULLSCREEN;
 		set_window_flags(arg->cli->win, arg->cli->flags);
 		x = scr->x;
+		border = 0;
 		if (scr->panel.win == XCB_NONE) {
 			y = scr->y;
 			w = scr->w;
@@ -3143,8 +3144,8 @@ static void place_window(struct arg *arg)
 			border = 0;
 		} else {
 			y = scr->top;
-			w = scr->w - 2 * BORDER_WIDTH;
-			h = scr->h - 2 * BORDER_WIDTH;
+			w = scr->w - 2 * border;
+			h = scr->h - 2 * border;
 		}
 		scr->tag->anchor = NULL;
 		break;
