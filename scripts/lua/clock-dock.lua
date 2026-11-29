@@ -10,22 +10,14 @@ function get_params()
 		fg = sys.get_color("normal-fg"),
 		screen = 0,
 		gravity = "right-anchor",
+		cmd = "fwm-script "
+			.. os.getenv("FWM_HOME")
+			.. "/scripts/lua/calendar.lua"
 	}
 end
 
 function spawn(cmd)
 	sys.spawn(cmd)
-end
-
-function start0()
-	spawn("fwm-clock -n clock-dock"
-		.. " -f " .. "\"%Y-%m-%d/%W %a %H:%M\""
-		.. " -bg " .. sys.get_color("normal-bg")
-		.. " -fg " .. sys.get_color("normal-fg")
-		.. " -fs " .. os.getenv("FWM_FONT_SIZE")
-		.. " -hd " .. os.getenv("FWM_HDPI")
-		.. " -vd " .. os.getenv("FWM_VDPI")
-		)
 end
 
 function start(fd)
