@@ -19,6 +19,7 @@
 #include <sys/syscall.h> // SYS_gettid
 #include <sys/types.h> // gettid()
 
+#include <limits.h>
 #include <math.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -3113,6 +3114,16 @@ static void place_window(struct arg *arg)
 	struct screen *scr = arg->scr;
 	struct client *cli = arg->cli;
 
+	if (arg->scr != NULL) {
+		scr = arg->scr;
+	} else {
+		scr = arg->cli->scr;
+	}
+
+	if (scr == NULL) {
+		return;
+	}
+
 	if (cli == NULL && scr->tag->anchor != NULL) {
 		arg->cli = curscr->tag->anchor;
 	}
@@ -4055,8 +4066,16 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 		list_del(&cli->list);
 	}
 
-	tt("screen %d, win %#x, geo %ux%u+%d+%d\n", scr->id, win, g->width,
-	   g->height, g->x, g->y);
+	tt("screen %d geo %ux%u+%d+%d, win %#x, geo %ux%u+%d+%d\n",
+		scr->id, scr->w, scr->h, scr->x, scr->y,
+		win, g->width, g->height, g->x, g->y);
+	if (g->width >= scr->w || g->height >= scr->h) {
+		flags |= CLI_FLG_FULLSCREEN;
+	} else if (cli != NULL) {
+		cli->flags &= ~CLI_FLG_FULLSCREEN;
+	} else {
+		flags &= ~CLI_FLG_FULLSCREEN;
+	}
 
 	scr->flags &= ~SCR_FLG_SWITCH_WINDOW;
 
@@ -4099,7 +4118,7 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	CLI_FLG_BOTRIGHT |\
 	CLI_FLG_TRAY |\
 	CLI_FLG_DOCK\
-)
+	)
 
 	if (!(winflags & WIN_FLG_SCAN) &&
 	    g->width < scr->w / 2 && g->height < scr->h / 2 &&
@@ -4157,11 +4176,15 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 
 	if (cli->flags & CLI_FLG_FULLSCREEN
 		&& curscr->panel.win == XCB_WINDOW_NONE) {
-		border_w = 0;
 		client_moveresize(cli, scr->x, scr->y, scr->w, scr->h);
 	} else {
-		border_w = BORDER_WIDTH;
 		client_moveresize(cli, g->x, g->y, g->width, g->height);
+	}
+
+	if (cli->flags & CLI_FLG_FULLSCREEN) {
+		border_w = 0;
+	} else {
+		border_w = BORDER_WIDTH;
 	}
 
 	border_width(cli->win, border_w);
@@ -6319,6 +6342,30 @@ static void tray_add(xcb_window_t win)
 	}
 }
 
+static void toggle_fullscreen(struct client *cli, uint32_t state_action)
+{
+	switch (state_action) {
+	case 0: /* _NET_WM_STATE_REMOVE */
+		dd("remove fullscreen win %#x \n", cli->win);
+		cli->pos = WIN_POS_CENTER;
+		break;
+	case 1: /* _NET_WM_STATE_ADD */
+		dd("add fullscreen win %#x \n", cli->win);
+		cli->pos = WIN_POS_FILL;
+		break;
+	case 2: /* _NET_WM_STATE_TOGGLE */
+		dd("toggle fullscreen win %#x \n", cli->win);
+		if (cli->flags & CLI_FLG_FULLSCREEN) {
+			cli->pos = WIN_POS_CENTER;
+		} else {
+			cli->pos = WIN_POS_FILL;
+		}
+		break;
+	default:
+		break;
+	}
+}
+
 #define SYSTEM_TRAY_REQUEST_DOCK 0
 #define SYSTEM_TRAY_BEGIN_MESSAGE 1
 #define SYSTEM_TRAY_CANCEL_MESSAGE 2
@@ -6327,6 +6374,8 @@ static void handle_client_message(xcb_client_message_event_t *e)
 {
 	struct arg arg = {0};
 
+	te("XCB_CLIENT_MESSAGE: win %#x, type %d\n", e->window, e->type);
+
 	print_atom_name(e->type);
 	tt("win %#x data[] = { %u, %u, %u, ... }, format %d type %d\n",
 	   e->window, e->data.data32[0], e->data.data32[1], e->data.data32[2],
@@ -6334,38 +6383,44 @@ static void handle_client_message(xcb_client_message_event_t *e)
 	print_atom_name(e->data.data32[0]);
 	print_atom_name(e->data.data32[1]);
 
-	if (e->type == a_net_wm_state &&  e->format == 32 &&
-	    e->data.data32[1] == a_maximize_win) {
-		tt("maximize win %#x\n", e->window);
-		if ((arg.cli = win2cli(e->window))) {
-			arg.cli->pos = WIN_POS_FILL;
-			place_window(&arg);
+	if (e->format != 32) {
+		return;
+	}
+
+	if (e->type == a_net_wm_state) {
+		if (e->data.data32[1] == a_maximize_win) {
+			tt("maximize win %#x\n", e->window);
+			if ((arg.cli = win2cli(e->window))) {
+				arg.cli->pos = WIN_POS_FILL;
+				place_window(&arg);
+			}
+		} else if (e->data.data32[1] == a_fullscreen
+			|| e->data.data32[2] == a_fullscreen) {
+			if ((arg.cli = win2cli(e->window)) != NULL) {
+				toggle_fullscreen(arg.cli, e->data.data32[0]);
+				place_window(&arg);
+			}
+		} else if (e->data.data32[1] == a_hidden) {
+			tt("_NET_WM_STATE_HIDDEN from win %#x\n", e->window);
 		}
-	} else if (e->type == a_net_wm_state &&  e->format == 32 &&
-		   e->data.data32[1] == a_fullscreen) {
-		tt("fullscreen win %#x\n", e->window);
-		if ((arg.cli = win2cli(e->window))) {
-			arg.cli->pos = WIN_POS_FILL;
-			place_window(&arg);
+	} else if (e->type == a_protocols) {
+		if (e->data.data32[0] == a_ping) {
+			tt("pong win %#x time %u\n", e->data.data32[2],
+				e->data.data32[1]);
 		}
-	} else if (e->type == a_net_wm_state &&  e->format == 32 &&
-		   e->data.data32[1] == a_hidden) {
-		tt("_NET_WM_STATE_HIDDEN from win %#x\n", e->window);
-	} else if (e->type == a_protocols && e->format == 32 &&
-		   e->data.data32[0] == a_ping) {
-		tt("pong win %#x time %u\n", e->data.data32[2],
-		   e->data.data32[1]);
-	} else if (e->type == a_systray && e->format == 32 &&
-		   e->data.data32[1] == SYSTEM_TRAY_REQUEST_DOCK) {
-		tray_add(e->data.data32[2]);
-	} else if (e->type == a_active_win && e->format == 32) {
+	} else if (e->type == a_systray) {
+		if (e->data.data32[1] == SYSTEM_TRAY_REQUEST_DOCK) {
+			tray_add(e->data.data32[2]);
+		}
+	} else if (e->type == a_active_win) {
 		if (e->window == toolbox.win) {
 			ii("---> HANDLE TOOLBOX %#x\n", toolbox.win);
 		}
 		arg.cli = win2cli(e->window);
 
-		if (!arg.cli || (arg.cli->flags & CLI_FLG_DOCK))
+		if (!arg.cli || (arg.cli->flags & CLI_FLG_DOCK)) {
 			return;
+		}
 
 		focus_tag(arg.cli->scr, arg.cli->tag);
 		xcb_flush(dpy);
@@ -6856,9 +6911,6 @@ static int handle_events(void)
 		handle_unmap_notify((xcb_unmap_notify_event_t *) e);
 		break;
 	case XCB_CLIENT_MESSAGE:
-		te("XCB_CLIENT_MESSAGE: win %#x, type %d\n",
-		   ((xcb_client_message_event_t *) e)->window,
-		   ((xcb_client_message_event_t *) e)->type);
 		handle_client_message((xcb_client_message_event_t *) e);
 		break;
 	case XCB_CONFIGURE_NOTIFY:
