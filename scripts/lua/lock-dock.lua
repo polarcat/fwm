@@ -10,7 +10,6 @@ function get_params()
 		cmd = "xscreensaver-command -lock",
 		bg = sys.get_color("normal-bg"),
 		fg = sys.get_color("normal-fg"),
-		screen = 0,
 	}
 end
 

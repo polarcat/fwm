@@ -22,12 +22,12 @@ end
 
 function start(fd)
 	local fg = sys.get_color("normal-fg")
-	local date = os.date("%Y-%m-%d/%W %a %H:%M")
+	local date = os.date("%G-%m-%d/%V %a %H:%M")
 
 	sys.write_fd(fd, "" .. "\t" .. fg .. "\t" .. date)
 
 	while true do
-		date = os.date("%Y-%m-%d/%W %a %H:%M")
+		date = os.date("%G-%m-%d/%V %a %H:%M")
 		sys.write_fd(fd, "" .. "\t" .. fg .. "\t" .. date)
 		sys.sleep(59)
 	end
