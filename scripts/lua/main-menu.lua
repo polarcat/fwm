@@ -79,5 +79,6 @@ function start()
 		return
 	end
 
+	sys.config.name = "main-menu"
 	show_main_menu()
 end
