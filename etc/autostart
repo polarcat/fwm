@@ -10,6 +10,7 @@ fwm-menu
 fwm-dock
 fwm-xkb
 udevadm
+xscreensaver-command
 "
 
 docks_="
@@ -29,6 +30,14 @@ claude-dock.lua
 
 killall $tools 2>/dev/null
 killall -9 $tools 2>/dev/null
+
+
+case $(basename $0) in
+cleanup)
+	exit 0
+	;;
+esac
+
 sleep 1
 
 for dock in $docks_; do

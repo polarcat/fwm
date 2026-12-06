@@ -2,11 +2,22 @@
 
 export FWM_HOME=$HOME/.fwm
 export FWM_LOG=$HOME/fwm${DISPLAY}.log
-export FWM_FONT=/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
 export FWM_ICONS=$HOME/.fonts/fontawesome/fontawesome-webfont.ttf
 export FWM_FONT_SIZE=7
 export XCURSOR_SIZE=42
 export XCURSOR_THEME=DMZ-White
+
+fonts="
+/usr/share/fonts/dejavu/DejaVuSansMono.ttf
+/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf
+"
+
+for font in $fonts; do
+	if [ -f "$font" ]; then
+		export FWM_FONT="$font"
+		break
+	fi
+done
 
 if [ -f $FWM_HOME/screenrc ]; then
 	# provides screen specific variables in order to maintain readable
@@ -30,5 +41,5 @@ if [ -f $HOME/bin/xkbmap ]; then
 	$HOME/bin/xkbmap
 fi
 
-fwm
-fwm-cleanup
+$FWM_HOME/bin/fwm
+$FWM_HOME/etc/cleanup
