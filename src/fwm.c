@@ -107,11 +107,11 @@ typedef uint8_t strlen_t;
 #define WIN_DELAY_US 10000
 
 #ifndef MIN_WIN_WIDTH
-#define MIN_WIN_WIDTH 10
+#define MIN_WIN_WIDTH 4
 #endif
 
 #ifndef MIN_WIN_HEIGHT
-#define MIN_WIN_HEIGHT 10
+#define MIN_WIN_HEIGHT 4
 #endif
 
 #define WIN_FLG_SCAN (1 << 0)
@@ -4017,17 +4017,20 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 		crc = 0;
 	}
 
-	if (g->width <= MIN_WIN_WIDTH || g->height <= MIN_WIN_HEIGHT) {
-		/* FIXME: current assumption is that window is not supposed
-		 * to be shown
-		 */
-		tt("ignore tiny window %#x geo %ux%u%+d%+d\n", win, g->width,
-		   g->height, g->x, g->y);
-		xcb_change_property(dpy, XCB_PROP_MODE_APPEND, rootscr->root,
-			a_client_list, XCB_ATOM_WINDOW, 32, 1, &win);
-		xcb_flush(dpy);
-		flags |= CLI_FLG_TINY;
-		goto out;
+	if (!(flags & CLI_FLG_TRAY) && !(flags & CLI_FLG_DOCK)) {
+		if (g->width <= MIN_WIN_WIDTH || g->height <= MIN_WIN_HEIGHT) {
+			/* FIXME: current assumption is that window is not
+			 * supposed to be shown
+			 */
+			tt("ignore tiny window %#x geo %ux%u%+d%+d\n", win,
+				g->width, g->height, g->x, g->y);
+			xcb_change_property(dpy, XCB_PROP_MODE_APPEND,
+				rootscr->root, a_client_list, XCB_ATOM_WINDOW,
+				32, 1, &win);
+			xcb_flush(dpy);
+			flags |= CLI_FLG_TINY;
+			goto out;
+		}
 	}
 
 	if (leader != XCB_WINDOW_NONE && !win2cli(leader)) {
