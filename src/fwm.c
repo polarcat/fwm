@@ -753,6 +753,8 @@ struct gamma_info {
 	float red;
 	float green;
 	float blue;
+
+	void *data;
 };
 
 /**
@@ -761,9 +763,11 @@ struct gamma_info {
 static uint16_t find_last_non_clamped(uint16_t *array, size_t size)
 {
 	size_t i;
+
 	for (i = size - 1; i > 0; i--) {
-		if (array[i] < 0xffff)
+		if (array[i] < 0xffff) {
 			return i;
+		}
 	}
 	return 0;
 }
@@ -818,19 +822,20 @@ static void get_crtc_gamma(xcb_randr_crtc_t crtc, struct gamma_info *gamma)
 	xcb_randr_get_crtc_gamma_reply_t *r;
 	xcb_randr_get_crtc_gamma_cookie_t c;
 
+	gamma->data = NULL;
 	errno = 0;
 	c = xcb_randr_get_crtc_gamma(dpy, crtc);
 	r = xcb_randr_get_crtc_gamma_reply(dpy, c, &e);
-	if (e) {
+	if (e != NULL) {
 		ee("get crtc %u gamma err %d\n", crtc, e->error_code);
-		goto out;
+		free(r);
+		return;
 	}
 
 	gamma->r = xcb_randr_get_crtc_gamma_red(r);
 	gamma->g = xcb_randr_get_crtc_gamma_green(r);
 	gamma->b = xcb_randr_get_crtc_gamma_blue(r);
-out:
-	free(r);
+	gamma->data = r;
 }
 
 static bool init_gamma(xcb_randr_crtc_t crtc, struct gamma_info *gamma)
@@ -846,21 +851,30 @@ static bool init_gamma(xcb_randr_crtc_t crtc, struct gamma_info *gamma)
 	uint16_t last_blue;
 	uint16_t *best_array;
 
+	gamma->r = NULL;
+	gamma->g = NULL;
+	gamma->b = NULL;
+	gamma->data = NULL;
+
 	gamma->size = get_crtc_gamma_size(crtc);
-	if (gamma->size == 0)
+	if (gamma->size == 0) {
 		return false;
+	}
 
-	gamma->r = gamma->g = gamma->b = NULL;
 	get_crtc_gamma(crtc, gamma);
-	if (!gamma->r || !gamma->g || !gamma->b)
+	if (gamma->r == NULL || gamma->g == NULL || gamma->b == NULL) {
 		return false;
+	}
 
-	if (gamma->red == 0)
+	if (gamma->red == 0) {
 	    gamma->red = 1.f;
-	if (gamma->green == 0)
+	}
+	if (gamma->green == 0) {
 	    gamma->green = 1.f;
-	if (gamma->blue == 0)
+	}
+	if (gamma->blue == 0) {
 	    gamma->blue = 1.f;
+	}
 
 	last_red = find_last_non_clamped(gamma->r, gamma->size);
 	last_green = find_last_non_clamped(gamma->g, gamma->size);
@@ -878,9 +892,9 @@ static bool init_gamma(xcb_randr_crtc_t crtc, struct gamma_info *gamma)
 		best_array = gamma->b;
 	}
 
-	if (last_best == 0)
+	if (last_best == 0) {
 		last_best = 1;
-
+	}
 
 	middle = last_best / 2;
 	i1 = (middle + 1.f) / gamma->size;
@@ -901,13 +915,13 @@ static bool init_gamma(xcb_randr_crtc_t crtc, struct gamma_info *gamma)
 		}
 
 		gamma->red = calc_gamma_color(gamma->r[last_red / 2],
-		 last_red, brightness, gamma->size);
+			last_red, brightness, gamma->size);
 
 		gamma->green = calc_gamma_color(gamma->g[last_green / 2],
-		 last_green, brightness, gamma->size);
+			last_green, brightness, gamma->size);
 
 		gamma->blue = calc_gamma_color(gamma->b[last_blue / 2],
-		 last_blue, brightness, gamma->size);
+			last_blue, brightness, gamma->size);
 	}
 
 	return true;
@@ -931,8 +945,9 @@ static void set_crtc_brightness(xcb_randr_crtc_t crtc, float brightness)
 	xcb_void_cookie_t c;
 	size_t i;
 
-	if (!init_gamma(crtc, &gamma))
+	if (!init_gamma(crtc, &gamma)) {
 		return;
+	}
 
 	red = 1.f / gamma.red;
 	green = 1.f / gamma.green;
@@ -965,12 +980,14 @@ static void set_crtc_brightness(xcb_randr_crtc_t crtc, float brightness)
 	}
 
 	c = xcb_randr_set_crtc_gamma(dpy, crtc, gamma.size,
-	 gamma.r, gamma.g, gamma.b);
+		gamma.r, gamma.g, gamma.b);
 
 	e = xcb_request_check(dpy, c);
 	if (e) {
 		ee("set crtc %u gamma err %d\n", crtc, e->error_code);
 	}
+
+	free(gamma.data);
 }
 
 static void set_root_brightness(float brightness)
@@ -2290,8 +2307,9 @@ static void run(const char *cmd)
 	const char *userhome = getenv("HOME");
 	pthread_t t;
 
-	if (userhome)
+	if (userhome) {
 		chdir(userhome);
+	}
 
 	pthread_create(&t, NULL, task, (void *) cmd);
 }
@@ -2311,11 +2329,12 @@ static void shutdown_wm(int sig)
 
 static void spawn(struct arg *arg)
 {
-	uint16_t len = homelen + sizeof("/keys/") + UCHAR_MAX;
+	uint16_t len = homelen + sizeof("/keys/ &") + UCHAR_MAX;
 	char *cmd;
 
-	if (!(cmd = calloc(1, len)))
+	if ((cmd = calloc(1, len)) == NULL) {
 		return;
+	}
 
 	snprintf(cmd, len, "%s/keys/%s &", homedir, arg->kmap->keyname);
 	run(cmd);
@@ -2323,13 +2342,14 @@ static void spawn(struct arg *arg)
 
 static void autostart(void)
 {
-	uint16_t len = homelen + sizeof("/autostart");
+	uint16_t len = homelen + sizeof("etc/autostart &");
 	char *cmd;
 
-	if (!(cmd = calloc(1, len)))
+	if ((cmd = calloc(1, len)) == NULL) {
 		return;
+	}
 
-	snprintf(cmd, len, "%s/autostart &", homedir);
+	snprintf(cmd, len, "%s/etc/autostart &", homedir);
 	run(cmd);
 }
 
@@ -7158,9 +7178,11 @@ int main()
 	struct pollfd pfds[FD_MAX];
 	const char *logfile;
 
-	if (setsid() < 0) {
-		ee("setsid failed\n");
-		return 1;
+	if (getpgrp() != getpid()) {
+		if (setsid() < 0) {
+			ee("setsid failed\n");
+			return 1;
+		}
 	}
 
 	close(STDIN_FILENO);
