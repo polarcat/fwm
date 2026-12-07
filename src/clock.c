@@ -92,7 +92,8 @@ static void wait(void)
 static void handle_configure_notify(xcb_configure_notify_event_t *e)
 {
 	if (e->height > height) {
-		set_text_pos(text, 0, (e->height - height) / 2);
+		set_text_pos(text, 0,
+		 get_text_valign(text, e->height, TEXT_VALIGN_CAP));
 	}
 
 	dd("prop:\n"
@@ -274,6 +275,7 @@ int main(int argc, char *argv[])
 
 	set_text_str(text, DEFAULT_STR, sizeof(DEFAULT_STR));
 	get_text_size(text, &width, &height);
+	set_text_pos(text, 0, get_text_valign(text, height, TEXT_VALIGN_INK));
 	set_text_color(text, fg, bg);
 
 	mask = XCB_CW_BACK_PIXEL | XCB_CW_EVENT_MASK;

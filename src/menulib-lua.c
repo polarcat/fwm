@@ -47,6 +47,11 @@
 #define MENU_APP "fwm-menu"
 #endif
 
+/* margin above and below menu row content, percent of font size */
+#ifndef ROW_PAD_PCT
+#define ROW_PAD_PCT 5
+#endif
+
 #define MENU_LOCK_PATH "/tmp/." MENU_APP ".lock"
 #define COLOR_DISTANCE 10
 #define PROMPT_LEN (sizeof("> ") - 1)
@@ -100,9 +105,8 @@ struct text_info {
 static struct text_info text_;
 static struct text_info icon_;
 
-static uint16_t text_h_;
 static int16_t text_y_;
-static int16_t icon_y_;
+static int16_t icon_y_; /* icon centring box height, see icon_box_height() */
 
 static char search_buf_[UCHAR_MAX];
 static uint8_t search_idx_ = PROMPT_LEN; /* '> ' */
@@ -187,10 +191,6 @@ static void get_space_width(fontid_t font_id)
 	get_text_size(text, &w, &h);
 	space_w_ = w;
 
-	set_text_str(text, "|", sizeof("|"));
-	get_text_size(text, &w, &h);
-	text_h_ = h;
-
 	destroy_text(&text);
 }
 
@@ -230,6 +230,17 @@ static int16_t draw_rect(uint8_t idx, bool focus)
 	return y;
 }
 
+/* Icons are centred by their own ink on the cap height centre of the text,
+ * which is where icons look aligned with text. Returns box height for
+ * get_text_valign(..., TEXT_VALIGN_INK) whose centre is that point. */
+static uint16_t icon_box_height(struct text *text, int16_t text_y)
+{
+	struct text_metrics m;
+
+	get_text_metrics(text, &m);
+	return 2 * (text_y + m.ascent) - m.cap;
+}
+
 static int16_t draw_col(struct column *col, uint8_t i, int16_t x, int16_t y,
 	bool focus)
 {
@@ -265,6 +276,9 @@ static int16_t draw_col(struct column *col, uint8_t i, int16_t x, int16_t y,
 	}
 
 	set_text_str(col->text, col->str, len);
+	if (col->text == icon_.txt) { // y is row top, centre each icon
+		y += get_text_valign(col->text, icon_y_, TEXT_VALIGN_INK);
+	}
 	set_text_pos(col->text, x, y);
 	set_text_color(col->text, fg, bg);
 	draw_text_xcb(&xcb, col->text);
@@ -370,7 +384,7 @@ static void draw_row(struct row *row, uint8_t idx, bool focus)
 		col->len = ptr - start;
 	}
 
-	y = draw_rect(idx, focus) + text_y_;
+	y = draw_rect(idx, focus);
 	x = x_pad_ * 2;
 
 	if (swap_col_idx_) {
@@ -380,8 +394,8 @@ static void draw_row(struct row *row, uint8_t idx, bool focus)
 	for (i = 0; i < cols_per_row_; i++) {
 		int16_t start_y = y;
 
-		if (row->cols[i].text == icon_.txt) {
-			start_y--; // HACK: icon is better aligned ths way.
+		if (row->cols[i].text != icon_.txt) { // icons: see draw_col()
+			start_y += text_y_;
 		}
 
 		draw_col(&row->cols[i], i, x, start_y, focus);
@@ -389,7 +403,7 @@ static void draw_row(struct row *row, uint8_t idx, bool focus)
 	}
 
 	if (focus) {
-		warp_pointer(page_w_ + x_pad_, y);
+		warp_pointer(page_w_ + x_pad_, y + row_h_ / 2); /* row middle */
 	}
 }
 
@@ -904,7 +918,7 @@ static void follow_pointer(xcb_motion_notify_event_t *e)
 		int16_t lolim = i * row_h_ + y_pad_;
 		int16_t uplim = lolim + row_h_;
 
-		if (e->event_y >= lolim && e->event_y <= uplim) {
+		if (e->event_y >= lolim && e->event_y < uplim) {
 			struct row *row = view_[i];
 
 			if (selrow_ != row) {
@@ -1024,13 +1038,9 @@ static bool init_rows(void)
 
 	x_pad_ = space_w_;
 	y_pad_ = x_pad_;
-	row_h_ = text_h_ + 2 * (space_w_ / 3);
-	text_y_ = (row_h_ - text_h_) / 2;
-	icon_y_ = text_y_;
-
-	if (!(text_y_ % 2)) {
-		text_y_++;
-	}
+	row_h_ = get_text_row_height(text_.txt, icon_.txt, ROW_PAD_PCT);
+	text_y_ = get_text_valign(text_.txt, row_h_, TEXT_VALIGN_CAP);
+	icon_y_ = icon_box_height(text_.txt, text_y_);
 
 	ptr = data_;
 	while (*ptr == '\n' && ptr < end) {
