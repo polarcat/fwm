@@ -42,6 +42,7 @@ struct text_info {
 	char *str;
 	uint8_t len;
 	uint8_t x;
+	enum text_valign valign;
 };
 
 struct ctx {
@@ -66,14 +67,13 @@ struct ctx {
 	uint16_t vdpi;
 	const char *text_font;
 	const char *icon_font;
-	uint8_t text_y;
-	uint8_t text_h;
 	const char *script;
 };
 
 static struct ctx ctx_;
-static struct text_info text_;
-static struct text_info icon_;
+/* text shares baseline with other panel text, icons are centred by ink */
+static struct text_info text_ = { .valign = TEXT_VALIGN_CAP };
+static struct text_info icon_ = { .valign = TEXT_VALIGN_INK };
 
 static uint8_t update_text(struct text_info *text)
 {
@@ -82,8 +82,9 @@ static uint8_t update_text(struct text_info *text)
 	}
 
 	set_text_color(text->txt, ctx_.fg, ctx_.bg);
-	set_text_pos(text->txt, text->x, ctx_.text_y);
 	set_text_str(text->txt, text->str, text->len);
+	set_text_pos(text->txt, text->x,
+	 get_text_valign(text->txt, ctx_.h, text->valign));
 	return 1;
 }
 
@@ -430,10 +431,6 @@ static int create_window(void)
 	xcb_map_window(ctx_.dpy, ctx_.win);
 	xcb_flush(ctx_.dpy);
 
-	if (ctx_.text_h < ctx_.h) {
-		ctx_.text_y = (ctx_.h - ctx_.text_h) / 2;
-	}
-
 	dd("win %#x wh (%u %u)\n", ctx_.win, ctx_.w, ctx_.h);
 	return 0;
 }
@@ -609,6 +606,7 @@ static uint16_t get_space_width(fontid_t font_id)
 static uint8_t init_text(struct text_info *text)
 {
 	uint16_t w;
+	uint16_t h;
 
 	if ((text->txt = create_text()) == NULL) {
 		return 0;
@@ -618,8 +616,10 @@ static uint8_t init_text(struct text_info *text)
 	set_text_pos(text->txt, text->x, 0);
 	set_text_color(text->txt, ctx_.fg, ctx_.bg);
 	set_text_str(text->txt, text->str, text->len);
-	get_text_size(text->txt, &w, &ctx_.h);
+	get_text_size(text->txt, &w, &h);
 	ctx_.w += w;
+	if (ctx_.h < h)
+		ctx_.h = h;
 	return 1;
 }
 
@@ -765,7 +765,6 @@ static int run(int argc, char *argv[])
 			ctx_.w += space;
 		}
 	}
-	ctx_.text_h = ctx_.h;
 
 	ctx_.dpy = xcb_connect(NULL, NULL);
 	if (!ctx_.dpy) {

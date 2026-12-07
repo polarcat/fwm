@@ -98,6 +98,11 @@ typedef uint8_t strlen_t;
 
 #define PANEL_SCREEN_GAP 0
 #define ITEM_V_MARGIN 2
+
+/* margin above and below panel content, percent of font size */
+#ifndef PANEL_PAD_PCT
+#define PANEL_PAD_PCT 5
+#endif
 #define ITEM_H_MARGIN 2
 
 #define BORDER_WIDTH 2
@@ -535,10 +540,9 @@ static fontid_t icon_font = INVALID_FONT_ID;
 
 static char *menu_icon;
 static uint8_t menu_icon_len;
-static uint16_t icon_text_y;
 static uint16_t panel_height;
 static uint16_t panel_space;
-static uint16_t panel_text_y;
+static int16_t panel_text_y;
 static uint8_t panel_top;
 static uint8_t tag_rect_y;
 static uint8_t tag_rect_h;
@@ -1763,7 +1767,7 @@ static void pin_window(struct arg *arg)
 static void print_menu(struct screen *scr)
 {
 	uint16_t x = scr->items[PANEL_AREA_MENU].x + tag_text_margin;
-	uint16_t y = (panel_height - menu_h) / 2 - 1;
+	int16_t y = get_text_valign(menu_text, panel_height, TEXT_VALIGN_INK);
 
 	set_text_pos(menu_text, x, y);
 	draw_panel_text(&scr->panel, menu_text);
@@ -1807,7 +1811,7 @@ static void print_div(struct screen *scr)
 {
 	uint16_t x = scr->items[PANEL_AREA_DIV].x + tag_text_margin;
 
-	set_text_pos(div_text, x, tag_text_margin);
+	set_text_pos(div_text, x, panel_text_y);
 	draw_panel_text(&scr->panel, div_text);
 }
 
@@ -2050,7 +2054,7 @@ static void draw_toolbox(const char *str, uint8_t len)
 	struct xcb xcb;
 	struct area area;
 	uint16_t x;
-	uint16_t y;
+	int16_t y;
 	uint16_t w;
 	uint16_t h;
 
@@ -2069,11 +2073,7 @@ static void draw_toolbox(const char *str, uint8_t len)
 		x++;
 	x /= 2;
 
-	y = toolbox.size - h;
-	if (y % 2)
-		y++;
-	y /= 2;
-
+	y = get_text_valign(toolbox.text, toolbox.size, TEXT_VALIGN_INK);
 	set_text_pos(toolbox.text, x, y);
 
 	xcb.dpy = dpy;
@@ -3663,8 +3663,11 @@ static void arrange_dock(struct screen *scr)
 		x -= w;
 		scr->items[PANEL_AREA_DOCK].w += w;
 
-		xcb_reparent_window(dpy, cli->win, cli->scr->panel.win, x, 0);
-		client_moveresize(cli, x, 0, cli->w, cli->h);
+		/* add_dock() made it panel_height - 2 * ITEM_V_MARGIN tall,
+		 * keep it vertically centred, i.e. aligned with tags */
+		xcb_reparent_window(dpy, cli->win, cli->scr->panel.win, x,
+		 ITEM_V_MARGIN);
+		client_moveresize(cli, x, ITEM_V_MARGIN, cli->w, cli->h);
 	}
 
 	scr->items[PANEL_AREA_DOCK].x = x;
@@ -4960,13 +4963,17 @@ static bool create_panel(struct screen *scr)
 	}
 
 	tag_text_margin = h / 3;
-	panel_height = h + tag_text_margin;
-	if (panel_height % 2)
-		panel_height++;
+	if (scr->panel.text) {
+		/* fit any text glyph and the menu icon with margin */
+		panel_height = get_text_row_height(scr->panel.text, menu_text,
+		 PANEL_PAD_PCT);
+	} else {
+		panel_height = h + tag_text_margin;
+	}
 
-	/* some magic numbers to make text aligments look nice */
-	icon_text_y = (panel_height - h) / 2 + 1;
-	panel_text_y = icon_text_y + 2;
+	/* same baseline for all panel text: centre capitals in the panel */
+	panel_text_y = get_text_valign(scr->panel.text, panel_height,
+	 TEXT_VALIGN_CAP);
 	tag_rect_h = panel_height - 4;
 	tag_rect_y = 2;
 
