@@ -2371,11 +2371,21 @@ static void update_current_window_var(xcb_window_t win)
 	setvar("current-window", val);
 }
 
-static void show_window_menu(struct arg *arg)
+/* run $FWM_HOME/panel/<name> launcher script, see configure.sh */
+static void run_panel_script(const char *name)
 {
-	uint16_t len;
+	size_t len = homelen + sizeof("/panel/") + strlen(name);
 	char *cmd;
 
+	if (!(cmd = calloc(1, len)))
+		return;
+
+	snprintf(cmd, len, "%s/panel/%s", homedir, name);
+	run(cmd); /* in its own thread, frees cmd */
+}
+
+static void show_window_menu(struct arg *arg)
+{
 	if (arg->cli == NULL || arg->cli->win == XCB_WINDOW_NONE) {
 		return;
 	}
@@ -2385,25 +2395,17 @@ static void show_window_menu(struct arg *arg)
 	raise_window(arg->cli->win);
 	focus_client(arg->cli);
 
-	len = homelen + sizeof("/panel/window-menu");
-	if (!(cmd = calloc(1, len))) {
-		return;
-	}
-
-	snprintf(cmd, len, "%s/panel/window-menu &", homedir);
-	run(cmd);
+	run_panel_script("window-menu");
 }
 
 static void show_main_menu(void)
 {
-	uint16_t len = homelen + sizeof("/panel/main-menu");
-	char *cmd;
+	run_panel_script("main-menu");
+}
 
-	if (!(cmd = calloc(1, len)))
-		return;
-
-	snprintf(cmd, len, "%s/panel/main-menu &", homedir);
-	run(cmd);
+static void show_tags_menu(void)
+{
+	run_panel_script("panel-menu");
 }
 
 static void clean(void)
@@ -4998,11 +5000,12 @@ static void reinit_panel(struct screen *scr)
 	x += scr->items[PANEL_AREA_MENU].w + panel_space;
 	print_menu(scr);
 
+	/* .w is width: match_area() relies on it */
 	scr->items[PANEL_AREA_TAGS].x = x;
-	scr->items[PANEL_AREA_TAGS].w = init_tags(scr);
+	scr->items[PANEL_AREA_TAGS].w = init_tags(scr) - x; /* returns end */
 
-	scr->items[PANEL_AREA_DIV].x = scr->items[PANEL_AREA_TAGS].w;
-	scr->items[PANEL_AREA_DIV].w += scr->items[PANEL_AREA_DIV].x + w;
+	scr->items[PANEL_AREA_DIV].x = x + scr->items[PANEL_AREA_TAGS].w;
+	scr->items[PANEL_AREA_DIV].w = w;
 	print_div(scr);
 
 	scr->items[PANEL_AREA_TITLE].x = scr->items[PANEL_AREA_DIV].x;
@@ -6138,7 +6141,7 @@ static bool match_area(struct screen *scr, enum panel_area area, int16_t x)
 {
 	int x1 = scr->items[area].x + scr->x;
 	int x2 = x1 + scr->items[area].w;
-	return (x >= x1 && x <= x2);
+	return (x >= x1 && x < x2); /* areas are adjacent, do not overlap */
 }
 
 #ifdef VERBOSE
@@ -6442,10 +6445,12 @@ static void handle_button_release(xcb_button_release_event_t *e)
 
 	curscr = coord2scr(e->root_x, e->root_y);
 	if (curscr->panel.win == e->event || curscr->panel.win == e->child) {
+		// show menus on button release otherwise app will fail to grab
+		// pointer.
 		if (match_area(curscr, PANEL_AREA_MENU, e->root_x)) {
-			show_main_menu(); // show menu on button release
-					  // otherwise app will fail to grab
-					  // pointer.
+			show_main_menu();
+		} else if (match_area(curscr, PANEL_AREA_DIV, e->root_x)) {
+			show_tags_menu(); // panel is redrawn on press
 		}
 	} else if (cli && cli->pos) {
 		struct arg arg = {0};

@@ -210,6 +210,9 @@ install_resources()
 	echo 'fwm-script $FWM_HOME/scripts/lua/window-menu.lua' > $basedir/panel/window-menu
 	chmod 0700 $basedir/panel/window-menu
 
+	echo 'fwm-script $FWM_HOME/scripts/lua/tags-menu.lua' > $basedir/panel/panel-menu
+	chmod 0700 $basedir/panel/panel-menu
+
 	cp -v etc/xinitrc $HOME/.xinitrc-fwm
 	cp -v etc/fwmrc $HOME/.fwmrc
 	cp -v etc/autostart $basedir/etc/
