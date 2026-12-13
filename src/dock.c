@@ -133,7 +133,7 @@ static uint16_t measure(struct text_info *text)
 }
 
 /* place icon and text for their current strings, returns window width
- * they need */
+ * they need, 0 if there is nothing to show */
 static uint16_t layout(void)
 {
 	uint16_t icon_w = measure(&icon_);
@@ -145,7 +145,7 @@ static uint16_t layout(void)
 	if (text_w)
 		return text_.x + text_w;
 
-	return icon_w ? icon_w : 1; /* zero width is not allowed in X */
+	return icon_w;
 }
 
 /* fwm watches this property and gives dock window requested width */
@@ -559,6 +559,7 @@ static void handle_user_request(int fd)
 	char *ptr;
 	char *msg[3] = {0};
 	int i = 0;
+	uint16_t w;
 
 	errno = 0;
 	if (read(fd, str, sizeof(str) - 1) < 1) {
@@ -607,9 +608,19 @@ static void handle_user_request(int fd)
 		dd("txt '%s' len %u\n", text_.str, text_.len);
 	}
 
+	w = layout();
+
+	if (ctx_.win == XCB_WINDOW_NONE) { /* had nothing to show so far */
+		if (w > 0) {
+			ctx_.w = w;
+			create_window(); /* drawn on expose */
+		}
+		return;
+	}
+
 	/* fwm resizes window if width changes, draw now anyway: text may be
 	 * clipped until then but this way nothing stale stays visible */
-	publish_width(layout());
+	publish_width(w > 0 ? w : 1); /* zero width is not allowed in X */
 	show();
 	xcb_flush(ctx_.dpy);
 }
@@ -827,7 +838,12 @@ static int run(int argc, char *argv[])
 
 	ctx_.scr = xcb_setup_roots_iterator(xcb_get_setup(ctx_.dpy)).data;
 
-	if (create_window() < 0) {
+	/* nothing to show, e.g. script only launches another dock program
+	 * (see cpu-dock.lua): no window, otherwise it takes that dock's place
+	 * in the panel; window is created once there is something to show */
+	if (ctx_.w == 0) {
+		ii("'%s' has nothing to show, no window\n", ctx_.name);
+	} else if (create_window() < 0) {
 		return EXIT_FAILURE;
 	}
 
@@ -875,7 +891,8 @@ static int run(int argc, char *argv[])
 	free(text_.str);
 	destroy_text(&icon_.txt);
 	destroy_text(&text_.txt);
-	xcb_destroy_window(ctx_.dpy, ctx_.win);
+	if (ctx_.win != XCB_WINDOW_NONE)
+		xcb_destroy_window(ctx_.dpy, ctx_.win);
 	xcb_disconnect(ctx_.dpy);
 	close_font(icon_.font_id);
 	close_font(text_.font_id);
