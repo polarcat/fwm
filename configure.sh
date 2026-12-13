@@ -93,6 +93,8 @@ install_keys()
 
 	mkdir -p $keysdir
 
+	echo -n 'next window' > $keysdir/mod_n
+
 	echo 'fwm-script $FWM_HOME/scripts/lua/main-menu.lua' > $keysdir/mod_m
 	chmod 0700 $keysdir/mod_m
 
