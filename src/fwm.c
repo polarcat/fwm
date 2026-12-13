@@ -4673,7 +4673,7 @@ static struct tag *get_tag(struct screen *scr, const char *name, uint8_t id)
 }
 
 static int add_tag(struct screen *scr, const char *name, uint8_t id,
- uint16_t pos, uint8_t active)
+ uint8_t active)
 {
 	struct tag *tag;
 	uint16_t h;
@@ -4689,14 +4689,140 @@ static int add_tag(struct screen *scr, const char *name, uint8_t id,
 		scr->tag = tag;
 
 	tag->w += tag_text_margin * 2;
-	tag->x = pos;
 	tag->flags = 0;
-	print_tag(scr, tag, active);
 
 	ii("screen %u '%s' tag '%s' len %u width %u\n", scr->id, scr->name, name,
 	 tag->nlen, tag->w);
 
-	return pos + tag->w + panel_space;
+	return 1;
+}
+
+/*
+ * Tags order on the panel:
+ *
+ * /<homedir>/screens/<screennumber>/tags/.order
+ *
+ * lists tag numbers from left to right, one per line; tags which are not
+ * listed follow in numeric order. Tag number stays tag's identity (windows,
+ * per-tag config, focus-tag command), the file only sets position.
+ */
+
+static uint16_t read_tag_order(uint8_t scr, uint8_t *ids, uint16_t max)
+{
+	char path[PATH_MAX];
+	char line[32];
+	uint16_t n = 0;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/screens/%u/tags/.order", homedir, scr);
+	if (!(f = fopen(path, "r")))
+		return 0;
+
+	while (n < max && fgets(line, sizeof(line), f)) {
+		char *end;
+		long id = strtol(line, &end, 10);
+		uint16_t i;
+
+		if (end == line || id < 0 || id >= UCHAR_MAX)
+			continue; /* empty line, comment or garbage */
+
+		for (i = 0; i < n && ids[i] != id; i++)
+			;
+
+		if (i == n) /* skip duplicates */
+			ids[n++] = id;
+	}
+
+	fclose(f);
+	return n;
+}
+
+static void write_tag_order(struct screen *scr)
+{
+	char path[PATH_MAX - sizeof(".tmp")];
+	char tmp[PATH_MAX];
+	struct list_head *cur;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/screens/%u/tags/.order", homedir,
+	 scr->id);
+	snprintf(tmp, sizeof(tmp), "%s/screens/%u/tags/.order.tmp", homedir,
+	 scr->id);
+
+	if (!(f = fopen(tmp, "w"))) {
+		ee("failed to write '%s', %s\n", tmp, strerror(errno));
+		return;
+	}
+
+	list_walk(cur, &scr->tags) {
+		fprintf(f, "%u\n", list2tag(cur)->id);
+	}
+
+	if (fclose(f) != 0 || rename(tmp, path) < 0) {
+		ee("failed to write '%s', %s\n", path, strerror(errno));
+		unlink(tmp);
+	}
+}
+
+static uint16_t tag_rank(struct tag *tag, uint8_t *ids, uint16_t n)
+{
+	uint16_t i;
+
+	for (i = 0; i < n; i++) {
+		if (ids[i] == tag->id)
+			return i;
+	}
+
+	return n + tag->id;
+}
+
+/* keep tags list in panel order, i.e. walking tags follows it too */
+static void sort_tags(struct screen *scr)
+{
+	uint8_t ids[UCHAR_MAX];
+	uint16_t n = read_tag_order(scr->id, ids, UCHAR_MAX);
+	struct list_head sorted;
+	struct list_head *cur, *tmp;
+
+	list_init(&sorted);
+
+	list_walk_safe(cur, tmp, &scr->tags) {
+		struct tag *tag = list2tag(cur);
+		uint16_t rank = tag_rank(tag, ids, n);
+		struct list_head *pos;
+
+		list_del(&tag->head);
+
+		list_walk(pos, &sorted) {
+			if (tag_rank(list2tag(pos), ids, n) > rank)
+				break;
+		}
+
+		list_add(pos, &tag->head); /* i.e. insert before pos */
+	}
+
+	list_walk_safe(cur, tmp, &sorted) {
+		list_del(cur);
+		list_add(&scr->tags, cur);
+	}
+}
+
+static int layout_tags(struct screen *scr, int16_t pos)
+{
+	struct list_head *cur;
+
+	sort_tags(scr);
+
+	list_walk(cur, &scr->tags) {
+		struct tag *tag = list2tag(cur);
+
+		tag->x = pos;
+		print_tag(scr, tag, tag == scr->tag ?
+		 ITEM_FLG_ACTIVE : ITEM_FLG_NORMAL);
+		pos += tag->w + panel_space;
+	}
+
+	return pos;
 }
 
 static int del_tag(struct screen *scr, uint8_t id)
@@ -4734,7 +4860,7 @@ static int del_tag(struct screen *scr, uint8_t id)
 
 static int init_tags(struct screen *scr)
 {
-	uint16_t pos;
+	uint16_t added = 0;
 	uint8_t i;
 	strlen_t len = homelen + sizeof("/screens/255/tags/255/name");
 	char path[len];
@@ -4746,7 +4872,6 @@ static int init_tags(struct screen *scr)
 	uint8_t active;
 
 	scr->tag ? (cur_id = scr->tag->id) : (cur_id = 0);
-	pos = scr->items[PANEL_AREA_TAGS].x;
 
 	for (i = 0; i < UCHAR_MAX; i++ ) {
 		delete = 0;
@@ -4776,14 +4901,14 @@ static int init_tags(struct screen *scr)
 		tt("screen %d tag %d name %s\n", scr->id, i, name);
 
 		cur_id == i ? (active = ITEM_FLG_ACTIVE) : (active = ITEM_FLG_NORMAL);
-		pos = add_tag(scr, name, i, pos, active);
+		added += add_tag(scr, name, i, active);
 		memset(name, 0, TAG_NAME_MAX);
 	}
 
-	if (pos == scr->items[PANEL_AREA_TAGS].x) /* none found, add default */
-		pos = add_tag(scr, scr->name, 0, pos, ITEM_FLG_ACTIVE);
+	if (!added) /* none found, add default */
+		add_tag(scr, scr->name, 0, ITEM_FLG_ACTIVE);
 
-	return pos;
+	return layout_tags(scr, scr->items[PANEL_AREA_TAGS].x);
 }
 
 static void move_panel(struct screen *scr)
@@ -5740,6 +5865,43 @@ static void retag_window_request(xcb_window_t win, uint8_t tag_id)
 	}
 }
 
+/* move tag one position left (dir < 0) or right on the panel */
+static void move_tag_request(uint8_t scr_id, uint8_t tag_id, int dir)
+{
+	struct list_head *cur;
+
+	list_walk(cur, &screens) {
+		struct screen *scr = list2screen(cur);
+		struct list_head *it;
+
+		if (scr->id != scr_id)
+			continue;
+
+		list_walk(it, &scr->tags) {
+			struct tag *tag = list2tag(it);
+			struct list_head *nb;
+
+			if (tag->id != tag_id)
+				continue;
+
+			nb = dir < 0 ? tag->head.prev : tag->head.next;
+			if (nb == &scr->tags)
+				return; /* already first or last */
+
+			list_del(&tag->head);
+
+			if (dir < 0)
+				list_add(nb, &tag->head); /* before neighbour */
+			else
+				list_top(nb, &tag->head); /* after neighbour */
+
+			write_tag_order(scr);
+			refresh_panel(scr->id);
+			return;
+		}
+	}
+}
+
 #define match(str0, str1) strncmp(str0, str1, sizeof(str1) - 1) == 0
 
 static void handle_user_request(int fd)
@@ -5791,6 +5953,19 @@ static void handle_user_request(int fd)
 		const char *arg = &name.str[sizeof("focus-tag")];
 		if (arg != NULL) {
 			focus_tag_by_id(atoi(arg));
+		}
+	} else if (match(name.str, "move-tag")) { /* <screen> <tag> left|right */
+		unsigned scr_id;
+		unsigned tag_id;
+		char dir[8];
+
+		if (sscanf(&name.str[sizeof("move-tag") - 1], "%u %u %7s",
+		 &scr_id, &tag_id, dir) == 3 && scr_id < UCHAR_MAX &&
+		 tag_id < UCHAR_MAX) {
+			if (strcmp(dir, "left") == 0)
+				move_tag_request(scr_id, tag_id, -1);
+			else if (strcmp(dir, "right") == 0)
+				move_tag_request(scr_id, tag_id, 1);
 		}
 	} else if (match(name.str, "move-window")) {
 		const char *arg = &name.str[sizeof("move-window")];
@@ -5891,12 +6066,209 @@ static void prepare_motion(struct client *cli)
 	xcb_flush(dpy);
 }
 
+/* Tag drag and drop: press a tag and hold it for TAG_LONG_PRESS ms, then
+ * move the pointer. The tag box follows the pointer horizontally only and
+ * stays within tags area; other tags make room for it and the order is
+ * saved on release. A short click works as before. */
+
+#define TAG_DRAG_MIN_MOVE 2 /* px, ignore jitter */
+
+static struct {
+	struct screen *scr;
+	struct tag *tag; /* pressed tag */
+	xcb_timestamp_t time; /* press time */
+	int16_t press_x; /* panel coordinates */
+	int16_t dx; /* pointer offset inside dragged box */
+	int16_t x; /* dragged box position */
+	int16_t min; /* range of box position, fixed when drag starts */
+	int16_t max;
+	uint8_t drop; /* position among other tags where it goes */
+	bool armed; /* button is held on a tag */
+	bool active; /* dragging */
+	bool cycle; /* pressed current tag: cycle windows on click */
+} tag_drag;
+
+static int16_t tags_start(struct screen *scr)
+{
+	return scr->items[PANEL_AREA_TAGS].x;
+}
+
+static int16_t tags_end(struct screen *scr)
+{
+	struct tag *last = list2tag(scr->tags.prev);
+	return last->x + last->w; /* layout_tags() keeps list in panel order */
+}
+
+/* Dropped tag goes to the slot closest to the box: slot k is where the box
+ * would be with k other tags in front of it. Ends of the range are exactly
+ * the first and the last slot, so the box can always get there, and it does
+ * not depend on current layout, i.e. nothing flip-flops. */
+static void update_tag_drop(void)
+{
+	struct list_head *cur;
+	int16_t slot = tag_drag.min;
+	int best = abs(tag_drag.x - slot);
+	uint8_t idx = 0;
+
+	tag_drag.drop = 0;
+
+	list_walk(cur, &tag_drag.scr->tags) {
+		struct tag *tag = list2tag(cur);
+
+		if (tag == tag_drag.tag)
+			continue;
+
+		slot += tag->w + panel_space;
+		idx++;
+
+		if (abs(tag_drag.x - slot) < best) {
+			best = abs(tag_drag.x - slot);
+			tag_drag.drop = idx;
+		}
+	}
+}
+
+static void draw_tag_drag(void)
+{
+	struct screen *scr = tag_drag.scr;
+	struct list_head *cur;
+	struct area area;
+	int16_t x = tags_start(scr);
+	uint8_t drop;
+	uint8_t idx = 0;
+
+	update_tag_drop();
+	drop = tag_drag.drop;
+
+	list_walk(cur, &scr->tags) {
+		struct tag *tag = list2tag(cur);
+
+		if (tag == tag_drag.tag)
+			continue;
+
+		if (idx++ == drop) /* room for dragged tag */
+			x += tag_drag.tag->w + panel_space;
+
+		tag->x = x;
+		x += tag->w + panel_space;
+	}
+
+	area.color = get_color(NORMAL_BG);
+	area.rect.x = tags_start(scr);
+	area.rect.y = tag_rect_y;
+	area.rect.width = tag_drag.max + tag_drag.tag->w - tags_start(scr);
+	area.rect.height = tag_rect_h;
+	clear_area(scr->panel.win, scr->panel.gc, &area);
+
+	list_walk(cur, &scr->tags) {
+		struct tag *tag = list2tag(cur);
+
+		if (tag == tag_drag.tag)
+			continue;
+
+		print_tag(scr, tag, tag == scr->tag ?
+		 ITEM_FLG_ACTIVE : ITEM_FLG_NORMAL);
+	}
+
+	tag_drag.tag->x = tag_drag.x; /* on top of others */
+	print_tag(scr, tag_drag.tag, ITEM_FLG_FOCUSED);
+	xcb_flush(dpy);
+}
+
+static void tag_drag_press(struct screen *scr, int16_t x, int16_t y,
+ xcb_timestamp_t time)
+{
+	struct list_head *cur;
+
+	memset(&tag_drag, 0, sizeof(tag_drag));
+
+	list_walk(cur, &scr->tags) {
+		struct tag *tag = list2tag(cur);
+
+		if (tag_pointed(tag, x, y)) {
+			tag_drag.tag = tag;
+			break;
+		}
+	}
+
+	if (!tag_drag.tag)
+		return;
+
+	tag_drag.scr = scr;
+	tag_drag.time = time;
+	tag_drag.press_x = x;
+	tag_drag.armed = true;
+	tag_drag.cycle = (tag_drag.tag == scr->tag);
+}
+
+static void tag_drag_motion(int16_t x, xcb_timestamp_t time)
+{
+	if (!tag_drag.active) {
+		if (list_single(&tag_drag.scr->tags))
+			return; /* nowhere to move */
+		else if ((xcb_timestamp_t)(time - tag_drag.time) < TAG_LONG_PRESS)
+			return; /* not a long press (yet) */
+		else if (abs(x - tag_drag.press_x) < TAG_DRAG_MIN_MOVE)
+			return;
+
+		tag_drag.active = true;
+		tag_drag.dx = tag_drag.press_x - tag_drag.tag->x;
+		/* layout is still the normal one here */
+		tag_drag.min = tags_start(tag_drag.scr);
+		tag_drag.max = tags_end(tag_drag.scr) - tag_drag.tag->w;
+	}
+
+	/* strictly horizontal, within tags area */
+	tag_drag.x = x - tag_drag.dx;
+
+	if (tag_drag.x < tag_drag.min)
+		tag_drag.x = tag_drag.min;
+	else if (tag_drag.x > tag_drag.max)
+		tag_drag.x = tag_drag.max;
+
+	draw_tag_drag();
+}
+
+static void tag_drag_release(int16_t y)
+{
+	struct screen *scr = tag_drag.scr;
+
+	if (tag_drag.active) {
+		struct list_head *cur;
+		uint8_t drop = tag_drag.drop;
+		uint8_t idx = 0;
+
+		list_del(&tag_drag.tag->head);
+
+		list_walk(cur, &scr->tags) {
+			if (idx++ == drop)
+				break;
+		}
+
+		list_add(cur, &tag_drag.tag->head); /* before cur or at end */
+		write_tag_order(scr);
+		refresh_panel(scr->id); /* redraws tags at their places */
+	} else if (tag_drag.cycle) { /* click on current tag */
+		select_tag(scr, tag_drag.press_x, y);
+	}
+
+	memset(&tag_drag, 0, sizeof(tag_drag));
+	xcb_flush(dpy);
+}
+
 static bool match_screen(xcb_button_press_event_t *e, struct screen *scr)
 {
 	if (match_area(scr, PANEL_AREA_TAGS, e->root_x)) {
 		dd("panel press time %u\n", e->time);
 		tag_time = e->time;
-		select_tag(scr, e->event_x, e->root_y);
+		tag_drag_press(scr, e->event_x, e->root_y, e->time);
+
+		/* other tag is selected at once, it can be dragged right
+		 * away; current one cycles its windows on click only, i.e.
+		 * not when it is dragged */
+		if (!tag_drag.cycle)
+			select_tag(scr, e->event_x, e->root_y);
+
 		xcb_flush(dpy);
 	} else if (match_area(scr, PANEL_AREA_TITLE, e->root_x)) {
 		scr->flags |= SCR_FLG_SWITCH_WINDOW_NOWARP;
@@ -5931,6 +6303,11 @@ static void handle_button_release(xcb_button_release_event_t *e)
 
 	te("XCB_BUTTON_RELEASE: pos %d,%d, event %#x, child %#x\n",
 		e->root_x, e->root_y, e->event, e->child);
+
+	if (tag_drag.armed) { /* press was on a tag */
+		tag_drag_release(e->root_y);
+		return;
+	}
 
 	if (motion_menu) {
 		motion_menu = false;
@@ -6114,6 +6491,11 @@ static void handle_motion_notify(xcb_motion_notify_event_t *e)
 
 	te("XCB_MOTION_NOTIFY: root %+d%+d, event %#x %+d%+d, child %#x\n",
 	   e->root_x, e->root_y, e->event, e->event_x, e->event_y, e->child);
+
+	if (tag_drag.armed) { /* button is held on a tag, see tag_drag */
+		tag_drag_motion(e->root_x - tag_drag.scr->x, e->time);
+		return;
+	}
 
 	motion_menu = false;
 	if (toolbox.win != XCB_WINDOW_NONE && e->child == toolbox.win) {

@@ -23,6 +23,34 @@ local function find_free_tag_id(scr)
 	return -1
 end
 
+-- Tag ids in panel order: as listed in tags/.order, then the rest by number,
+-- the same way fwm orders them.
+local function sorted_tag_ids(scr, ids)
+	local rank = {}
+	local n = 0
+	local path = os.getenv("FWM_HOME") .. "/screens/" .. scr .. "/tags/.order"
+	local file = io.open(path, "r")
+
+	if file then
+		for line in file:lines() do
+			local id = tonumber(line:match("^%s*(%d+)"))
+			if id and not rank[id] then
+				rank[id] = n
+				n = n + 1
+			end
+		end
+		file:close()
+	end
+
+	table.sort(ids, function(a, b)
+		local ra = rank[a] or n + a
+		local rb = rank[b] or n + b
+		return ra < rb
+	end)
+
+	return ids
+end
+
 local function show_create_menu(menu, scr)
 	local tag = find_free_tag_id(scr)
 	if tag < 0 then
@@ -67,6 +95,33 @@ local function show_rename_menu(menu, scr, tag, name)
 	sys.run_wm_cmd("refresh-panel " .. scr)
 end
 
+-- Drop deleted tag from tags/.order, otherwise new tag which reuses its id
+-- would take its old position instead of going to the end.
+local function forget_tag_order(scr, tag)
+	local path = os.getenv("FWM_HOME") .. "/screens/" .. scr .. "/tags/.order"
+	local file = io.open(path, "r")
+	if not file then
+		return
+	end
+
+	local lines = {}
+	for line in file:lines() do
+		if tonumber(line:match("^%s*(%d+)")) ~= tonumber(tag) then
+			table.insert(lines, line)
+		end
+	end
+	file:close()
+
+	file = io.open(path .. ".tmp", "w")
+	if not file then
+		return
+	end
+
+	file:write(table.concat(lines, "\n"), #lines > 0 and "\n" or "")
+	file:close()
+	os.rename(path .. ".tmp", path)
+end
+
 local function delete_tag(scr, tag)
 	local path = os.getenv("FWM_HOME")
 		.. "/screens/" .. scr
@@ -74,6 +129,7 @@ local function delete_tag(scr, tag)
 
 
 	sys.rmdir(path)
+	forget_tag_order(scr, tag)
 	sys.run_wm_cmd("refresh-panel " .. scr)
 end
 
@@ -90,6 +146,8 @@ local function show_edit_menu(menu)
 		"\a\t\n",
 		"\a\tcreate\n",
 		"\a\trename\n",
+		"\a\tmove left\n",
+		"\a\tmove right\n",
 	}
 
 	if count == "0" then
@@ -116,7 +174,13 @@ local function show_edit_menu(menu)
 	elseif fields[2] == "rename" then
 		show_rename_menu(menu, scr, tag, name)
 		return
-	elseif fields[2] == "delete" then
+	elseif fields[2] == "move left" then
+		sys.run_wm_cmd("move-tag " .. scr .. " " .. tag .. " left")
+		return
+	elseif fields[2] == "move right" then
+		sys.run_wm_cmd("move-tag " .. scr .. " " .. tag .. " right")
+		return
+	elseif fields[2] and fields[2]:match("^delete ") then -- "delete '<name>'"
 		delete_tag(scr, tag)
 		return
 	end
@@ -137,19 +201,24 @@ end
 local function show_menu(menu)
 	local menu_items = { "\a\t\t\n", "\n" }
 	local tags_dir = os.getenv("FWM_HOME") .. "/screens/0/tags"
+	local ids = {}
 	for tag_id in lfs.dir(tags_dir) do
-		if tag_id ~= "." and tag_id ~= ".." then
-			local path = tags_dir .. "/" .. tag_id .. "/name"
-			local file = io.open(path, "r")
-			if file then
-				local tag_name = file:read("*l")
-				file:close()
-				table.insert(menu_items, "\a\t"
-					.. tag_name
-					.. "\t"
-					.. tag_id
-					.. "\n")
-			end
+		if tonumber(tag_id) then
+			table.insert(ids, tonumber(tag_id))
+		end
+	end
+
+	for _, tag_id in ipairs(sorted_tag_ids(0, ids)) do
+		local path = tags_dir .. "/" .. tag_id .. "/name"
+		local file = io.open(path, "r")
+		if file then
+			local tag_name = file:read("*l")
+			file:close()
+			table.insert(menu_items, "\a\t"
+				.. tag_name
+				.. "\t"
+				.. tag_id
+				.. "\n")
 		end
 	end
 

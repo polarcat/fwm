@@ -185,6 +185,14 @@ Customizations
   - _~/.fwm/popup/_
   - _~/.fwm/screens/0/dock/_
 
+* tag order: tag numbers listed one per line from left to right in
+  _~/.fwm/screens/0/tags/.order_; tags which are not listed follow in numeric
+  order. The tag number stays the tag's identity (its windows, its
+  configuration, `focus-tag`), only the position changes. Tags can be moved
+  with `move-tag <screen> <tag> left|right` (also in the tags menu), which
+  rewrites the file, or dragged on the panel: press a tag, hold it for a
+  moment and move it left or right.
+
 * dock order: list dock names (window class instance or window name, e.g.
   `bat-dock`), one per line from left to right, in
   _~/.fwm/screens/0/dock/.order_; empty lines and lines starting with `#`
