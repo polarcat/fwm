@@ -362,6 +362,8 @@ static void draw_row(struct row *row, uint8_t idx, bool focus)
 	col->text = text_.txt;
 
 	if (*col->str == '\n') { // Separator line.
+		fill_rect(cfg_.bg, x_pad_, idx * row_h_ + y_pad_, page_w_,
+			row_h_); // clear what previous page had there
 		draw_line(idx);
 		return;
 	}
@@ -876,7 +878,7 @@ static void key_press(xcb_key_press_event_t *e)
 	} else if (sym == XK_Next && pages_num_ > 1 &&
 		   page_idx_ < pages_num_ - 1) {
 		page_down();
-	} else if (sym == XK_Prior && pages_num_ > 1 && page_idx_ > 1) {
+	} else if (sym == XK_Prior && pages_num_ > 1 && page_idx_ > 0) {
 		page_up();
 	} else if (sym == XK_Up) {
 		line_up();
@@ -981,44 +983,70 @@ static bool handle_newline(struct newline_info *info)
 {
 	rows_num_++;
 
-	if (info->col == 0 && *info->ptr == '\n') {
-		return true;
-	}
-
-	if (info->col + 1 < cols_per_row_) {
+	if (info->ptr == info->row_start) {
+		/* separator line, nothing to measure */
+	} else if (info->col + 1 < cols_per_row_) {
 		loge("expected %u columns in row %u", cols_per_row_, rows_num_);
 		return false;
-	} else if (info->col == cols_per_row_ - 1) {
-		uint8_t len = info->ptr - info->col_start;
+	} else {
+		uint8_t len = info->ptr - info->row_start;
 
 		if (info->w > cols_px_[info->col]) {
 			cols_px_[info->col] = info->w;
 		}
-
-		len = info->ptr - info->row_start;
 
 		if (len > info->row_max_len) {
 			info->row_max_len = len;
 			info->longest_row = info->row_start;
 		}
 
-		info->row_start = info->ptr + 1;
 		info->col = 0; /* reset lengths counter */
+	}
 
-		uint8_t page;
-		if (cfg_.page_size < 1) {
-			page = 0;
-		} else {
-			page = rows_num_ / cfg_.page_size;
-		}
+	/* every row incl. separators counts, otherwise page would not start
+	 * at page_size boundary and a row could be shown on no page */
+	info->row_start = info->ptr + 1;
 
-		if (pages_[page].rowptr == NULL) {
-			pages_[page].rowptr = info->row_start;
-			pages_[page].rowidx = rows_num_;
-		}
+	uint8_t page;
+	if (cfg_.page_size < 1) {
+		page = 0;
+	} else {
+		page = rows_num_ / cfg_.page_size;
+	}
+
+	if (pages_[page].rowptr == NULL) {
+		pages_[page].rowptr = info->row_start;
+		pages_[page].rowidx = rows_num_;
 	}
 
 	return true;
+}
+
+/* menu taller than screen is taken as fullscreen window by fwm, so show
+ * as many rows per page as fit on screen leaving room for the panel */
+static void limit_page_size(void)
+{
+	int avail;
+	int rows;
+
+	if (scr_ == NULL || row_h_ == 0) {
+		return;
+	}
+
+	avail = scr_->height_in_pixels - 2 * row_h_ - 2 * y_pad_;
+	if (cfg_.searchbar) {
+		avail -= row_h_;
+	}
+
+	rows = avail / row_h_;
+	if (rows < 1) {
+		rows = 1;
+	}
+
+	if (cfg_.page_size < 1 || cfg_.page_size > rows) {
+		logd("page size %d --> %d", cfg_.page_size, rows);
+		cfg_.page_size = rows;
+	}
 }
 
 static bool init_rows(void)
@@ -1041,6 +1069,7 @@ static bool init_rows(void)
 	row_h_ = get_text_row_height(text_.txt, icon_.txt, ROW_PAD_PCT);
 	text_y_ = get_text_valign(text_.txt, row_h_, TEXT_VALIGN_CAP);
 	icon_y_ = icon_box_height(text_.txt, text_y_);
+	limit_page_size();
 
 	ptr = data_;
 	while (*ptr == '\n' && ptr < end) {
