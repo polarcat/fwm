@@ -64,6 +64,8 @@ struct text {
 	int16_t y; /* top of the line box, i.e. baseline is at y + ascent */
 	union rgb fg;
 	union rgb bg;
+	union rgb hole; /* bg of enclosed empty areas, see set_text_hole_color() */
+	uint8_t hole_set:1;
 
 	/* returned values */
 	uint8_t measured:1;
@@ -622,6 +624,95 @@ static inline void draw_bmp(struct draw *d, struct bmp *bmp, uint16_t y)
 }
 #endif
 
+/* Glyph pixels for hole colour: 0 outside, 1 hole. Empty pixels (coverage
+ * below half) connected to the bitmap edge are outside, enclosed ones are
+ * holes, e.g. the X cut out of a solid square; inked pixels take the side
+ * they touch so their edges blend towards the right colour. Returns NULL if
+ * glyph has no holes or on error, i.e. everything is outside. */
+#define HOLE_EMPTY 128
+
+static uint8_t *glyph_holes(FT_Bitmap *bmp)
+{
+	uint16_t w = bmp->width;
+	uint16_t h = bmp->rows;
+	uint32_t n = (uint32_t) w * h;
+	uint8_t *cov = bmp->buffer; /* same layout as in draw_glyph() */
+	uint8_t *side; /* 0 unknown, 1 outside, 2 hole */
+	uint32_t *stack;
+	uint32_t top = 0;
+	bool holes = false;
+
+	if (n == 0 || !(side = calloc(n, 1))) {
+		return NULL;
+	} else if (!(stack = malloc(n * sizeof(*stack)))) {
+		free(side);
+		return NULL;
+	}
+
+	for (uint32_t i = 0; i < n; i++) { /* seed: empty edge pixels */
+		uint16_t x = i % w;
+		uint16_t y = i / w;
+
+		if ((x == 0 || y == 0 || x == w - 1 || y == h - 1)
+			&& cov[i] < HOLE_EMPTY) {
+			side[i] = 1;
+			stack[top++] = i;
+		}
+	}
+
+	while (top > 0) { /* flood empty pixels from the edge */
+		uint32_t i = stack[--top];
+		uint16_t x = i % w;
+		uint32_t nb[4];
+		uint8_t k = 0;
+
+		if (x > 0) nb[k++] = i - 1;
+		if (x < w - 1) nb[k++] = i + 1;
+		if (i >= w) nb[k++] = i - w;
+		if (i + w < n) nb[k++] = i + w;
+
+		while (k-- > 0) {
+			if (!side[nb[k]] && cov[nb[k]] < HOLE_EMPTY) {
+				side[nb[k]] = 1;
+				stack[top++] = nb[k];
+			}
+		}
+	}
+
+	for (uint32_t i = 0; i < n; i++) { /* the rest of empty ones: holes */
+		if (!side[i] && cov[i] < HOLE_EMPTY) {
+			side[i] = 2;
+			holes = true;
+		}
+	}
+
+	free(stack);
+
+	if (!holes) {
+		free(side);
+		return NULL;
+	}
+
+	for (uint32_t i = 0; i < n; i++) { /* inked: side of a neighbour */
+		uint16_t x = i % w;
+
+		if (side[i]) {
+			continue;
+		} else if ((x > 0 && side[i - 1] == 2)
+			|| (x < w - 1 && side[i + 1] == 2)
+			|| (i >= w && side[i - w] == 2)
+			|| (i + w < n && side[i + w] == 2)) {
+			side[i] = 3; /* hole edge; 3: not to spread further */
+		}
+	}
+
+	for (uint32_t i = 0; i < n; i++) {
+		side[i] = (side[i] >= 2);
+	}
+
+	return side;
+}
+
 /* mix fg over bg by glyph coverage c (0..255), per channel, rounded */
 static inline uint8_t blend(uint8_t fg, uint8_t bg, uint8_t c)
 {
@@ -634,6 +725,7 @@ static inline void draw_glyph(struct draw *d)
 {
 	int16_t y_offs = d->baseline - d->glyph->y_max;
 	FT_Bitmap *bmp = &d->glyph->bmp->bitmap;
+	uint8_t *holes = d->text->hole_set ? glyph_holes(bmp) : NULL;
 #ifndef SLOW_DRAW
 	uint8_t *rgba_ptr = d->font->bmp.data;
 	struct bmp buf;
@@ -656,10 +748,13 @@ static inline void draw_glyph(struct draw *d)
 
 			/* plain alpha blending: edges must mix fg and bg, otherwise
 			 * they get off colour halos on e.g. saturated bg */
+			union rgb *bg = (holes && holes[offset]) ?
+				&d->text->hole : &d->text->bg;
+
 			rgb.data = 0;
-			rgb.r = blend(d->text->fg.r, d->text->bg.r, c);
-			rgb.g = blend(d->text->fg.g, d->text->bg.g, c);
-			rgb.b = blend(d->text->fg.b, d->text->bg.b, c);
+			rgb.r = blend(d->text->fg.r, bg->r, c);
+			rgb.g = blend(d->text->fg.g, bg->g, c);
+			rgb.b = blend(d->text->fg.b, bg->b, c);
 #ifdef DRAW_BY_PIXEL
 			d->px = rgb.r << 16 | rgb.g << 8 | rgb.b;
 #endif
@@ -693,6 +788,7 @@ static inline void draw_glyph(struct draw *d)
 			d->glyph->x_adv, d->text->h);
 #endif
 	}
+	free(holes);
 #ifndef DRAW_BY_PIXEL
 	draw_bmp(d, &buf, y_offs);
 #endif
@@ -817,6 +913,28 @@ void set_text_color(struct text *text, uint32_t fg, uint32_t bg)
 		text->fg.data = fg;
 		text->bg.data = bg;
 	}
+}
+
+void set_text_hole_color(struct text *text, int32_t rgb)
+{
+	if (text) {
+		text->hole_set = (rgb >= 0);
+		text->hole.data = rgb >= 0 ? (uint32_t) rgb : 0;
+	}
+}
+
+void get_text_ink(struct text *text, int16_t *top, int16_t *bottom)
+{
+	*top = 0;
+	*bottom = 0;
+
+	if (!text || !text->str || invalid_font_id(text->font_id)) {
+		return;
+	}
+
+	measure_text(text);
+	*top = text->ink_top;
+	*bottom = text->ink_bottom;
 }
 
 void get_text_size(struct text *text, uint16_t *w, uint16_t *h)

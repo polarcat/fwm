@@ -209,6 +209,21 @@ function system.spawn(cmd)
 	os.execute(cmd .. " >/dev/null 2>&1 &")
 end
 
+-- Menu cell with its own colours: text colour fg, if given a box of bg colour
+-- behind it, and opts.hole: colour of glyph holes, e.g. a white X in a solid
+-- square icon: "\a" .. sys.colored(icon, 0xc32d2d, nil, { hole = 0xffffff })
+-- Tag format (see menulib-lua.c): ESC RRGGBB [':' RRGGBB] ['/' RRGGBB].
+function system.colored(text, fg, bg, opts)
+	local tag = string.format("\27%06x", fg)
+	if bg then
+		tag = tag .. string.format(":%06x", bg)
+	end
+	if opts and opts.hole then
+		tag = tag .. string.format("/%06x", opts.hole)
+	end
+	return tag .. text
+end
+
 function system.run(cmd)
 	os.execute(cmd .. " >/dev/null 2>&1")
 end

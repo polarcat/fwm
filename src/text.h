@@ -54,9 +54,15 @@ void set_text_font(struct text *, fontid_t, float font_size);
 void set_text_pos(struct text *, int16_t x, int16_t y);
 void set_text_str(struct text *, const char *, uint16_t len);
 void set_text_color(struct text *, uint32_t fg, uint32_t bg);
+/* colour for enclosed empty areas of glyphs, e.g. the X cut out of a solid
+ * square icon, instead of bg; outside of glyphs bg stays; < 0 unsets */
+void set_text_hole_color(struct text *, int32_t rgb);
 /* w is ink width, h is ink height of the current string */
 void get_text_size(struct text *, uint16_t *w, uint16_t *h);
 void get_text_metrics(struct text *, struct text_metrics *);
+/* ink extents of the current string relative to baseline, y axis up, i.e.
+ * ink is drawn from baseline - top to baseline - bottom */
+void get_text_ink(struct text *, int16_t *top, int16_t *bottom);
 /* height of a row (e.g. menu item) where text is centred with
  * TEXT_VALIGN_CAP and icons (optional) with TEXT_VALIGN_INK around the same
  * line, so that any glyph of either font fits with a margin of pad_pct

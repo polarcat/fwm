@@ -233,6 +233,75 @@ static int16_t draw_rect(uint8_t idx, bool focus)
 /* Icons are centred by their own ink on the cap height centre of the text,
  * which is where icons look aligned with text. Returns box height for
  * get_text_valign(..., TEXT_VALIGN_INK) whose centre is that point. */
+/* Colour tag at cell start: ESC RRGGBB [':' RRGGBB] ['/' RRGGBB], i.e. text
+ * colour, optional background box and optional colour of glyph holes (e.g.
+ * the X cut out of a solid square icon), see system.colored() in
+ * system-lib.lua */
+#define COLOR_TAG '\x1b'
+#define COLOR_LEN 6
+
+static bool parse_hex6(const char *str, uint32_t *val)
+{
+	uint32_t v = 0;
+	int i;
+
+	for (i = 0; i < COLOR_LEN; i++) {
+		char c = str[i];
+
+		if (c >= '0' && c <= '9') {
+			v = (v << 4) | (c - '0');
+		} else if (c >= 'a' && c <= 'f') {
+			v = (v << 4) | (c - 'a' + 10);
+		} else if (c >= 'A' && c <= 'F') {
+			v = (v << 4) | (c - 'A' + 10);
+		} else {
+			return false;
+		}
+	}
+
+	*val = v;
+	return true;
+}
+
+/* optional "<sep>RRGGBB" at str + *pos, moves *pos past it */
+static int32_t tag_color(const char *str, size_t len, size_t *pos, char sep)
+{
+	uint32_t val;
+
+	if (*pos + 1 + COLOR_LEN > len || str[*pos] != sep
+		|| !parse_hex6(str + *pos + 1, &val)) {
+		return -1;
+	}
+
+	*pos += 1 + COLOR_LEN;
+	return val;
+}
+
+/* returns tag length, 0 if there is none; colours not given are -1 */
+static uint8_t color_tag(const char *str, size_t len, int32_t *fg, int32_t *bg,
+	int32_t *hole)
+{
+	size_t pos = 0;
+	int32_t f = tag_color(str, len, &pos, COLOR_TAG);
+	int32_t b = f < 0 ? -1 : tag_color(str, len, &pos, ':');
+	int32_t h = f < 0 ? -1 : tag_color(str, len, &pos, '/');
+
+	if (fg) {
+		*fg = f;
+	}
+	if (bg) {
+		*bg = b;
+	}
+	if (hole) {
+		*hole = h;
+	}
+
+	return pos;
+}
+
+/* Icons are centred by their own ink on the cap height centre of the text,
+ * which is where icons look aligned with text. Returns box height for
+ * get_text_valign(..., TEXT_VALIGN_INK) whose centre is that point. */
 static uint16_t icon_box_height(struct text *text, int16_t text_y)
 {
 	struct text_metrics m;
@@ -241,6 +310,88 @@ static uint16_t icon_box_height(struct text *text, int16_t text_y)
 	return 2 * (text_y + m.ascent) - m.cap;
 }
 
+#define CELL_BOX_PAD_PCT 12 // padding around ink, percent of its size
+
+/* Background box of a cell around the ink of its text (x, row_y: where the
+ * text is drawn and row top, col_w: column width, i.e. next column starts at
+ * x + col_w): with no padding it covers exactly the ink, i.e. icons which
+ * have a frame (e.g. window-close) get it filled; with padding icons get a
+ * square box if there is room, text a box around its letters. It stays inside
+ * the row and clear of the next column, but never gets smaller than the ink. */
+static void draw_cell_box(struct text *text, int16_t x, int16_t row_y,
+	uint16_t col_w, uint32_t color)
+{
+	struct text_metrics m;
+	uint16_t w;
+	uint16_t h;
+	int16_t ink_top; // ink rows, y axis down
+	int16_t pad;
+	int16_t ext_x; // box sides beyond ink
+	int16_t ext_y;
+	int16_t max_ext;
+	int16_t top;
+	int16_t bottom;
+
+	get_text_size(text, &w, &h); // for one glyph w is its ink width
+	get_text_metrics(text, &m);
+
+	if (text == icon_.txt) { // same placement as in draw_col()
+		int16_t side = w > h ? w : h;
+		int16_t baseline = row_y + m.ascent
+			+ get_text_valign(text, icon_y_, TEXT_VALIGN_INK);
+		int16_t top;
+		int16_t bottom;
+
+		get_text_ink(text, &top, &bottom);
+		ink_top = baseline - top;
+		h = top - bottom;
+		pad = side * CELL_BOX_PAD_PCT / 100;
+		if (pad > 0) { // square button around the glyph
+			ext_x = (side - w) / 2 + pad;
+			ext_y = (side - h) / 2 + pad;
+		} else { // exactly the ink
+			ext_x = 0;
+			ext_y = 0;
+		}
+	} else {
+		int16_t baseline = row_y + text_y_ + m.ascent;
+
+		h = m.asc_ink + m.desc_ink;
+		ink_top = baseline - m.asc_ink;
+		pad = m.em * CELL_BOX_PAD_PCT / 100;
+		ext_x = pad;
+		ext_y = pad;
+	}
+
+	// keep half a space clear before the next column
+	max_ext = (int16_t)col_w - (int16_t)w - space_w_ / 2;
+	if (ext_x > max_ext) {
+		ext_y -= ext_x - max_ext; // stay square-ish
+		ext_x = max_ext;
+	}
+	if (ext_x < 0) {
+		ext_x = 0;
+	}
+	if (ext_y < 0) {
+		ext_y = 0;
+	}
+
+	top = ink_top - ext_y;
+	bottom = ink_top + h + ext_y;
+
+	if (top < row_y) { // never into neighbour rows
+		top = row_y;
+	}
+	if (bottom > row_y + row_h_) {
+		bottom = row_y + row_h_;
+	}
+
+	logd("cell box ink %ux%u at %d, col %u: box %dx%d", w, h, x, col_w,
+		w + 2 * ext_x, bottom - top);
+	fill_rect(color, x - ext_x, top, w + 2 * ext_x, bottom - top);
+}
+
+/* y is row top */
 static int16_t draw_col(struct column *col, uint8_t i, int16_t x, int16_t y,
 	bool focus)
 {
@@ -248,6 +399,9 @@ static int16_t draw_col(struct column *col, uint8_t i, int16_t x, int16_t y,
 	uint16_t h;
 	uint32_t fg;
 	uint32_t bg;
+	int32_t tag_fg;
+	int32_t tag_bg;
+	int32_t tag_hole;
 	uint8_t len;
 	struct xcb xcb = { dpy_, win_, gc_ };
 
@@ -258,12 +412,23 @@ static int16_t draw_col(struct column *col, uint8_t i, int16_t x, int16_t y,
 		col->len--;
 	}
 
+	len = color_tag(col->str, col->len, &tag_fg, &tag_bg, &tag_hole);
+	col->str += len; // cell text without tag, also for XK_Right
+	col->len -= len;
+
 	if (focus) {
 		fg = cfg_.selfg;
 		bg = cfg_.selbg;
 	} else {
 		fg = cfg_.fg;
 		bg = cfg_.bg;
+	}
+
+	if (tag_bg >= 0) { // own box: looks the same when selected
+		fg = tag_fg;
+		bg = tag_bg;
+	} else if (tag_fg >= 0) { // kept when selected too, e.g. red close icon
+		fg = tag_fg;
 	}
 
 	set_text_str(col->text, col->str, col->len);
@@ -276,12 +441,20 @@ static int16_t draw_col(struct column *col, uint8_t i, int16_t x, int16_t y,
 	}
 
 	set_text_str(col->text, col->str, len);
-	if (col->text == icon_.txt) { // y is row top, centre each icon
+	if (tag_bg >= 0 && col->len > 0) {
+		draw_cell_box(col->text, x, y, cols_px_[i], bg);
+	}
+
+	if (col->text == icon_.txt) { // centre each icon in the row
 		y += get_text_valign(col->text, icon_y_, TEXT_VALIGN_INK);
+	} else {
+		y += text_y_;
 	}
 	set_text_pos(col->text, x, y);
 	set_text_color(col->text, fg, bg);
+	set_text_hole_color(col->text, tag_hole); // text objects are shared
 	draw_text_xcb(&xcb, col->text);
+	set_text_hole_color(col->text, -1);
 
 	return x + w + x_pad_;
 }
@@ -394,13 +567,7 @@ static void draw_row(struct row *row, uint8_t idx, bool focus)
 	}
 
 	for (i = 0; i < cols_per_row_; i++) {
-		int16_t start_y = y;
-
-		if (row->cols[i].text != icon_.txt) { // icons: see draw_col()
-			start_y += text_y_;
-		}
-
-		draw_col(&row->cols[i], i, x, start_y, focus);
+		draw_col(&row->cols[i], i, x, y, focus);
 		x += cols_px_[i];
 	}
 
@@ -496,7 +663,10 @@ static bool find_col(const char *rowstr, uint8_t idx)
 	while (*ptr != '\n') {
 		if (*ptr == '\t') {
 			if (col_idx == idx) {
-				if (match_col(col_start, ptr - col_start)) {
+				uint8_t len = ptr - col_start;
+				uint8_t tag = color_tag(col_start, len, NULL, NULL, NULL);
+
+				if (match_col(col_start + tag, len - tag)) {
 					return true;
 				}
 			}
@@ -509,7 +679,10 @@ static bool find_col(const char *rowstr, uint8_t idx)
 	}
 
 	if (*ptr == '\n' && idx == cols_per_row_ - 1) {
-		if (match_col(col_start, ptr - col_start)) {
+		uint8_t len = ptr - col_start;
+		uint8_t tag = color_tag(col_start, len, NULL, NULL, NULL);
+
+		if (match_col(col_start + tag, len - tag)) {
 			return true;
 		}
 	}
@@ -977,6 +1150,7 @@ struct newline_info {
 	char *row_start;
 	uint8_t row_max_len;
 	char *longest_row;
+	uint8_t tags; // bytes of colour tags in row, not visible
 };
 
 static bool handle_newline(struct newline_info *info)
@@ -989,7 +1163,7 @@ static bool handle_newline(struct newline_info *info)
 		loge("expected %u columns in row %u", cols_per_row_, rows_num_);
 		return false;
 	} else {
-		uint8_t len = info->ptr - info->row_start;
+		uint8_t len = info->ptr - info->row_start - info->tags;
 
 		if (info->w > cols_px_[info->col]) {
 			cols_px_[info->col] = info->w;
@@ -1062,6 +1236,7 @@ static bool init_rows(void)
 	uint8_t row_max_len;
 	bool icon;
 	bool has_icon;
+	uint8_t row_tags = 0;
 	struct text *text;
 
 	x_pad_ = space_w_;
@@ -1159,6 +1334,11 @@ static bool init_rows(void)
 				icon = false;
 			}
 
+			uint8_t tag = color_tag(col_start, ptr - col_start, NULL,
+				NULL, NULL);
+			col_start += tag; // measure what is shown
+			row_tags += tag;
+
 			cols_size_[col] = ptr - col_start + 1;
 			set_text_str(text, col_start, cols_size_[col]);
 			get_text_size(text, &w, &h);
@@ -1182,7 +1362,9 @@ static bool init_rows(void)
 					.col_start = col_start,
 					.row_max_len = row_max_len,
 					.longest_row = longest_row,
+					.tags = row_tags,
 				};
+				row_tags = 0;
 				if (!handle_newline(&info)) {
 					return false;
 				}

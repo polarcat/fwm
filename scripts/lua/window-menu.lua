@@ -48,7 +48,8 @@ function start()
 		"\a\tcenter\n",
 		"\a\tflag\n",
 		"\n",
-		"\a\tclose\n",
+		"\a" .. sys.colored("", 0xc32d2d, nil, { hole = sys.config.bg })
+			.. "\tclose\n",
 		"\n",
 	}
 
