@@ -59,7 +59,7 @@ function get_params()
 	return {
 		name = "bat-dock",
 		icon = icon_,
-		text = "0%   ",
+		text = "0%",
 		cmd = "fwm-script "
 			.. os.getenv("FWM_HOME")
 			.. "/scripts/lua/bat-info.lua",

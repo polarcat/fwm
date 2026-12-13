@@ -582,6 +582,7 @@ static xcb_atom_t a_usertime;
 static xcb_atom_t a_ping;
 static xcb_atom_t a_fwm_window_bc;
 static xcb_atom_t a_fwm_window_flags;
+static xcb_atom_t a_fwm_dock_width; /* width fwm-dock wants, see dock.c */
 
 static strlen_t actname_max = UCHAR_MAX - 1;
 
@@ -643,9 +644,9 @@ static uint32_t get_window_property(xcb_window_t win, xcb_atom_t atom)
 
 	if (r == NULL) {
 		return 0;
-	} else if (r->type != XCB_ATOM_CARDINAL || r->format != 32) {
-		return 0;
-	} else if (xcb_get_property_value_length(r) > (int)sizeof(uint32_t)) {
+	} else if (r->type != XCB_ATOM_CARDINAL || r->format != 32 ||
+	 xcb_get_property_value_length(r) != (int)sizeof(uint32_t)) {
+		free(r); /* e.g. property is not set */
 		return 0;
 	}
 
@@ -3612,6 +3613,20 @@ static void restore_current_tag()
 	closedir(d);
 }
 
+static xcb_window_t window_parent(xcb_window_t win)
+{
+	xcb_window_t parent = XCB_WINDOW_NONE;
+	xcb_query_tree_reply_t *r;
+
+	r = xcb_query_tree_reply(dpy, xcb_query_tree(dpy, win), NULL);
+	if (r) {
+		parent = r->parent;
+		free(r);
+	}
+
+	return parent;
+}
+
 static void arrange_dock(struct screen *scr)
 {
 	struct list_head *cur, *tmp;
@@ -3663,10 +3678,15 @@ static void arrange_dock(struct screen *scr)
 		x -= w;
 		scr->items[PANEL_AREA_DOCK].w += w;
 
+		/* reparenting unmaps and maps window again, i.e. it flickers,
+		 * avoid that since docks are re-arranged when width changes */
+		if (window_parent(cli->win) != cli->scr->panel.win) {
+			xcb_reparent_window(dpy, cli->win, cli->scr->panel.win,
+			 x, ITEM_V_MARGIN);
+		}
+
 		/* add_dock() made it panel_height - 2 * ITEM_V_MARGIN tall,
 		 * keep it vertically centred, i.e. aligned with tags */
-		xcb_reparent_window(dpy, cli->win, cli->scr->panel.win, x,
-		 ITEM_V_MARGIN);
 		client_moveresize(cli, x, ITEM_V_MARGIN, cli->w, cli->h);
 	}
 
@@ -3714,6 +3734,14 @@ static void add_dock(struct client *cli, uint8_t bw)
 
 	if (cli->flags & CLI_FLG_TRAY) {
 		window_state(cli->win, XCB_ICCCM_WM_STATE_NORMAL);
+	} else { /* docks may ask for another width, e.g. when text changes */
+		uint32_t val = XCB_EVENT_MASK_PROPERTY_CHANGE;
+		uint32_t w = get_window_property(cli->win, a_fwm_dock_width);
+
+		xcb_change_window_attributes(dpy, cli->win, XCB_CW_EVENT_MASK,
+		 &val);
+		if (w > 0 && w <= cli->scr->w / 2)
+			cli->w = w;
 	}
 
 	if (bw > 0) { /* adjust width if client desires to have a border */
@@ -6286,9 +6314,33 @@ static void handle_wmname(xcb_property_notify_event_t *e)
 	}
 }
 
+/* fwm-dock changed its content and wants another width */
+static void handle_dock_width(xcb_window_t win)
+{
+	struct client *cli = win2cli(win);
+	uint32_t w;
+
+	if (!cli || !(cli->flags & CLI_FLG_DOCK) || cli->flags & CLI_FLG_TRAY)
+		return;
+
+	w = get_window_property(win, a_fwm_dock_width);
+	if (w == 0 || w == cli->w || w > cli->scr->w / 2) /* sanity check */
+		return;
+
+	dd("dock win %#x width %u --> %u\n", win, cli->w, w);
+	cli->w = w;
+	arrange_dock(cli->scr);
+	xcb_flush(dpy);
+}
+
 static void handle_property_notify(xcb_property_notify_event_t *e)
 {
 	print_atom_name(e->atom);
+
+	if (e->atom == a_fwm_dock_width) {
+		handle_dock_width(e->window);
+		return;
+	}
 
 	if (e->atom == XCB_ATOM_WM_NAME) {
 		if (e->window == rootscr->root) {
@@ -7089,6 +7141,7 @@ static void init_rootwin(void)
 	a_ping = atom_by_name("_NET_WM_PING");
 	a_fwm_window_bc = make_atom("FWM_WINDOW_BC");
 	a_fwm_window_flags = make_atom("FWM_WINDOW_FLAGS");
+	a_fwm_dock_width = make_atom("FWM_DOCK_WIDTH");
 
 	xcb_delete_property(dpy, win, a_supported);
 	support_atom(&a_active_win);

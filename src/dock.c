@@ -41,7 +41,7 @@ struct text_info {
 	struct text *txt;
 	char *str;
 	uint8_t len;
-	uint8_t x;
+	uint16_t x;
 	enum text_valign valign;
 };
 
@@ -57,8 +57,11 @@ struct ctx {
 	const char *cmd;
 	xcb_drawable_t win;
 	xcb_gcontext_t gc;
-	uint16_t w;
+	uint16_t w; /* current window size */
 	uint16_t h;
+	uint32_t want_w; /* width published in FWM_DOCK_WIDTH */
+	xcb_atom_t a_width;
+	uint16_t space; /* gap between icon and text */
 	uint32_t fg;
 	uint32_t bg;
 	bool done;
@@ -72,8 +75,14 @@ struct ctx {
 
 static struct ctx ctx_;
 /* text shares baseline with other panel text, icons are centred by ink */
-static struct text_info text_ = { .valign = TEXT_VALIGN_CAP };
-static struct text_info icon_ = { .valign = TEXT_VALIGN_INK };
+static struct text_info text_ = {
+	.font_id = INVALID_FONT_ID,
+	.valign = TEXT_VALIGN_CAP,
+};
+static struct text_info icon_ = {
+	.font_id = INVALID_FONT_ID,
+	.valign = TEXT_VALIGN_INK,
+};
 
 static uint8_t update_text(struct text_info *text)
 {
@@ -103,13 +112,54 @@ static void show(void)
 
 	if (icon_.len > 0 && update_text(&icon_)) {
 		draw_text_xcb(&xcb, icon_.txt);
-	} else if (icon_.len == 0) {
-		text_.x = 0;
 	}
 
 	if (text_.len > 0 && update_text(&text_)) {
 		draw_text_xcb(&xcb, text_.txt);
 	}
+}
+
+static uint16_t measure(struct text_info *text)
+{
+	uint16_t w = 0;
+	uint16_t h = 0;
+
+	if (text->len > 0 && text->txt) {
+		set_text_str(text->txt, text->str, text->len);
+		get_text_size(text->txt, &w, &h);
+	}
+
+	return w;
+}
+
+/* place icon and text for their current strings, returns window width
+ * they need */
+static uint16_t layout(void)
+{
+	uint16_t icon_w = measure(&icon_);
+	uint16_t text_w = measure(&text_);
+
+	icon_.x = 0;
+	text_.x = (icon_w && text_w) ? icon_w + ctx_.space : 0;
+
+	if (text_w)
+		return text_.x + text_w;
+
+	return icon_w ? icon_w : 1; /* zero width is not allowed in X */
+}
+
+/* fwm watches this property and gives dock window requested width */
+static void publish_width(uint16_t w)
+{
+	uint32_t val = w;
+
+	if (val == ctx_.want_w || ctx_.a_width == XCB_ATOM_NONE)
+		return;
+
+	ctx_.want_w = val;
+	xcb_change_property(ctx_.dpy, XCB_PROP_MODE_REPLACE, ctx_.win,
+	 ctx_.a_width, XCB_ATOM_CARDINAL, 32, 1, &val);
+	dd("win %#x wants width %u\n", ctx_.win, w);
 }
 
 static void *run_script(void *arg)
@@ -407,7 +457,7 @@ static int create_window(void)
 	val[1] |= XCB_EVENT_MASK_VISIBILITY_CHANGE;
 	val[1] |= XCB_EVENT_MASK_KEY_PRESS;
 	val[1] |= XCB_EVENT_MASK_BUTTON_PRESS;
-	val[1] |= XCB_EVENT_MASK_RESIZE_REDIRECT;
+	val[1] |= XCB_EVENT_MASK_STRUCTURE_NOTIFY; /* size set by fwm */
 
 	xcb_create_window(ctx_.dpy, XCB_COPY_FROM_PARENT, ctx_.win,
 	 ctx_.scr->root, 0, 0, ctx_.w, ctx_.h, 0, XCB_WINDOW_CLASS_INPUT_OUTPUT,
@@ -428,30 +478,14 @@ static int create_window(void)
 		dd("pid %u win 0x%x\n", ctx_.pid, ctx_.win);
 	}
 
+	ctx_.a_width = getatom("FWM_DOCK_WIDTH", sizeof("FWM_DOCK_WIDTH") - 1);
+	publish_width(ctx_.w);
+
 	xcb_map_window(ctx_.dpy, ctx_.win);
 	xcb_flush(ctx_.dpy);
 
 	dd("win %#x wh (%u %u)\n", ctx_.win, ctx_.w, ctx_.h);
 	return 0;
-}
-
-static void resize(xcb_resize_request_event_t *e)
-{
-	dd("win %#x wh (%u %u) --> (%u %u)\n", e->window, ctx_.w, ctx_.h,
-	 e->width, e->height);
-
-	if (e->height > ctx_.h) { /* have to re-create window to resize gc */
-		ctx_.h = e->height;
-		xcb_free_gc(ctx_.dpy, ctx_.gc);
-		xcb_destroy_window(ctx_.dpy, ctx_.win);
-		xcb_flush(ctx_.dpy);
-
-		if (create_window() < 0) {
-			ee("failed to create new window %ux%u\n", e->width,
-				e->height);
-			exit(1); /* consider it fatal */
-		}
-	}
 }
 
 static int handle_events(void)
@@ -488,10 +522,19 @@ static int handle_events(void)
 			spawn(ctx_.cmd);
 		}
 		break;
-	case XCB_RESIZE_REQUEST:
-		dd("XCB_RESIZE_REQUEST\n");
-		resize((xcb_resize_request_event_t *) e);
+	case XCB_CONFIGURE_NOTIFY: { /* fwm resized or moved us */
+		xcb_configure_notify_event_t *ce = (void *) e;
+
+		if (ce->window == ctx_.win &&
+		 (ce->width != ctx_.w || ce->height != ctx_.h)) {
+			dd("win %#x wh (%u %u) --> (%u %u)\n", ce->window,
+			 ctx_.w, ctx_.h, ce->width, ce->height);
+			ctx_.w = ce->width;
+			ctx_.h = ce->height;
+			show(); /* no expose when shrinking */
+		}
 		break;
+	}
 	default:
 		dd("got message type %d\n", type);
 	}
@@ -543,7 +586,7 @@ static void handle_user_request(int fd)
 		ptr++;
 	}
 
-	if (msg[0] && icon_.str) {
+	if (msg[0] && icon_.txt) {
 		free(icon_.str);
 		icon_.str = strdup(msg[0]);
 		icon_.len = strlen(icon_.str);
@@ -564,7 +607,11 @@ static void handle_user_request(int fd)
 		dd("txt '%s' len %u\n", text_.str, text_.len);
 	}
 
+	/* fwm resizes window if width changes, draw now anyway: text may be
+	 * clipped until then but this way nothing stale stays visible */
+	publish_width(layout());
 	show();
+	xcb_flush(ctx_.dpy);
 }
 
 static inline void handle_control_event2(struct pollfd *pfd)
@@ -613,13 +660,15 @@ static uint8_t init_text(struct text_info *text)
 	}
 
 	set_text_font(text->txt, text->font_id, ctx_.font_size);
-	set_text_pos(text->txt, text->x, 0);
 	set_text_color(text->txt, ctx_.fg, ctx_.bg);
-	set_text_str(text->txt, text->str, text->len);
-	get_text_size(text->txt, &w, &h);
-	ctx_.w += w;
-	if (ctx_.h < h)
-		ctx_.h = h;
+
+	if (text->len > 0) { /* initial height only, fwm sets real one */
+		set_text_str(text->txt, text->str, text->len);
+		get_text_size(text->txt, &w, &h);
+		if (ctx_.h < h)
+			ctx_.h = h;
+	}
+
 	return 1;
 }
 
@@ -738,33 +787,37 @@ static int run(int argc, char *argv[])
 
 	if (!icon_.str && !text_.str) {
 		ww("missing text or icon\n");
-		text_.str = "error";
+		text_.str = strdup("error"); /* freed on update */
 		text_.len = strlen(text_.str);
 	}
 
-	if (icon_.len > 0) {
+	/* open both fonts if possible: script may show icon or text later
+	 * even if it starts without; fail only for what is shown now */
+	if (icon_.len > 0 || ctx_.icon_font) {
 		icon_.font_id = open_font(ctx_.icon_font, ctx_.hdpi, ctx_.vdpi);
 		if (invalid_font_id(icon_.font_id)) {
-			return EXIT_FAILURE;
+			if (icon_.len > 0)
+				return EXIT_FAILURE;
 		} else if (!init_text(&icon_)) {
 			return EXIT_FAILURE;
 		}
-
-		text_.x = ctx_.w;
 	}
 
-	if (text_.len > 0) {
+	if (text_.len > 0 || ctx_.text_font) {
 		text_.font_id = open_font(ctx_.text_font, ctx_.hdpi, ctx_.vdpi);
 		if (invalid_font_id(text_.font_id)) {
-			return EXIT_FAILURE;
+			if (text_.len > 0)
+				return EXIT_FAILURE;
 		} else if (!init_text(&text_)) {
 			return EXIT_FAILURE;
-		} else if (icon_.len > 0) {
-			uint8_t space = get_space_width(text_.font_id);
-			text_.x += space;
-			ctx_.w += space;
+		} else {
+			ctx_.space = get_space_width(text_.font_id);
 		}
 	}
+
+	ctx_.w = layout();
+	if (ctx_.h == 0)
+		ctx_.h = 1;
 
 	ctx_.dpy = xcb_connect(NULL, NULL);
 	if (!ctx_.dpy) {
