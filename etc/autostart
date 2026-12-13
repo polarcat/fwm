@@ -15,6 +15,7 @@ xscreensaver-command
 
 docks_="
 cpu-dock
+docker-dock
 usb-dock
 lan-dock
 wlan-dock
