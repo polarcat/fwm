@@ -9,7 +9,6 @@ function get_params()
 		bg = sys.get_color("normal-bg"),
 		fg = sys.get_color("normal-fg"),
 		screen = 0,
-		gravity = "left-anchor",
 	}
 end
 

@@ -47,7 +47,6 @@ struct text_info {
 
 struct ctx {
 	uint8_t screen;
-	const char *gravity;
 	const char *control;
 	int pipe[2]; // pipefd[0] = read end, pipefd[1] = write end.
 	xcb_connection_t *dpy;
@@ -276,7 +275,8 @@ static inline bool lua_field_bool(lua_State *lua, char const *key)
 	return ret;
 }
 
-static bool install_dock(uint8_t screen, const char *name, const char *gravity)
+/* tells fwm that window with this name is a dock on given screen */
+static bool install_dock(uint8_t screen, const char *name)
 {
 	int file_mode = S_IRUSR | S_IWUSR;
 	const char *home = getenv("FWM_HOME");
@@ -285,6 +285,9 @@ static bool install_dock(uint8_t screen, const char *name, const char *gravity)
 
 	if (home == NULL) {
 		ee("FWM_HOME is not set, dock won't start\n");
+		return false;
+	} else if (name[0] == '\0' || name[0] == '.' || strchr(name, '/')) {
+		ee("Invalid dock name '%s'\n", name);
 		return false;
 	}
 
@@ -300,19 +303,8 @@ static bool install_dock(uint8_t screen, const char *name, const char *gravity)
 		return false;
 	}
 
-	if (gravity == NULL) {
-		gravity = "left-gravity";
-	}
-
 	snprintf(path, sizeof(path), "%s/screens/%u/dock/%s", home, screen,
-		gravity);
-	if (mkdir(path, S_IRWXU) < 0 && errno != EEXIST) {
-		ee("Failed to create '%s'\n", path);
-		return false;
-	}
-
-	snprintf(path, sizeof(path), "%s/screens/%u/dock/%s/%s", home, screen,
-		gravity, name);
+		name);
 	if ((fd = open(path, O_WRONLY | O_CREAT | O_EXCL, file_mode)) < 0) {
 		if (errno != EEXIST) {
 			ee("Failed to install '%s'\n", path);
@@ -330,7 +322,6 @@ static bool install_dock(uint8_t screen, const char *name, const char *gravity)
 static bool read_params(void)
 {
 	uint8_t screen;
-	char *gravity;
 	lua_State *lua;
 	bool ret = false;
 
@@ -377,15 +368,7 @@ static bool read_params(void)
 	ctx_.control = lua_field_string(lua, "control");
 
 	screen = atoi(lua_field_string(lua, "screen"));
-	gravity = lua_field_string(lua, "gravity");
-
-	if (gravity[0] == '\0') {
-		free(gravity);
-		gravity = strdup("left-gravity");
-	}
-
-	ret = install_dock(screen, ctx_.name, gravity);
-	free(gravity);
+	ret = install_dock(screen, ctx_.name);
 
 out:
 	lua_close(lua);

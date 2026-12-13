@@ -135,9 +135,6 @@ typedef uint8_t strlen_t;
 #define CLI_FLG_MOVE (1 << 9)
 #define CLI_FLG_FULLSCREEN (1 << 10)
 #define CLI_FLG_POPUP (1 << 11)
-#define CLI_FLG_LANCHOR (1 << 13)
-#define CLI_FLG_RANCHOR (1 << 14)
-#define CLI_FLG_LDOCK (1 << 15)
 #define CLI_FLG_TINY (1 << 16)
 #define CLI_FLG_TOP (1 << 17)
 
@@ -345,6 +342,9 @@ struct client {
 	uint8_t pos; /* enum winpos */
 	uint64_t ts; /* raise timestamp */
 	uint32_t focus_seq;
+	uint32_t dock_crc[2]; /* crc of dock's WM_CLASS instance and WM_NAME */
+	uint16_t dock_rank; /* position from left, see arrange_dock() */
+	uint32_t dock_seq; /* order of appearance */
 };
 
 uint32_t focus_seq;
@@ -2571,40 +2571,98 @@ static uint8_t tray_window(xcb_window_t win)
 }
 #endif
 
-static bool check_gravity(uint8_t scr, const char *name, const char *gravity)
+/* dock order: $FWM_HOME/screens/<n>/dock/.order lists dock names (WM_CLASS
+ * instance or WM_NAME) one per line from left to right; empty lines and
+ * lines starting with '#' are ignored */
+
+#define DOCK_ORDER_MAX 128
+
+/* reads crc of each listed name to crc[], returns number of names */
+static uint16_t read_dock_order(uint8_t scr, uint32_t *crc, uint16_t max)
+{
+	char path[PATH_MAX];
+	char line[256];
+	uint16_t n = 0;
+	FILE *f;
+
+	snprintf(path, sizeof(path), "%s/screens/%u/dock/.order", homedir, scr);
+	if (!(f = fopen(path, "r")))
+		return 0;
+
+	while (n < max && fgets(line, sizeof(line), f)) {
+		char *beg = line;
+		char *end;
+
+		while (*beg == ' ' || *beg == '\t')
+			beg++;
+
+		end = beg + strlen(beg);
+		while (end > beg && (end[-1] == '\n' || end[-1] == '\r' ||
+		 end[-1] == ' ' || end[-1] == '\t'))
+			end--;
+
+		if (end == beg || *beg == '#')
+			continue;
+
+		crc[n++] = crc32(beg, end - beg);
+	}
+
+	fclose(f);
+	return n;
+}
+
+static bool dock_listed(uint8_t scr, const char *name)
+{
+	uint32_t crc[DOCK_ORDER_MAX];
+	uint32_t name_crc = crc32((char *)name, strlen(name));
+	uint16_t n = read_dock_order(scr, crc, DOCK_ORDER_MAX);
+
+	while (n-- > 0) {
+		if (crc[n] == name_crc)
+			return true;
+	}
+
+	return false;
+}
+
+/* installed by fwm-dock: $FWM_HOME/screens/<n>/dock/<name> */
+static bool dock_installed(uint8_t scr, const char *name)
 {
 	const char *home = getenv("FWM_HOME");
 	char path[PATH_MAX];
 	struct stat st = {0};
 
-	snprintf(path, sizeof(path), "%s/screens/%u/dock/%s/%s", home, scr,
-		gravity, name);
+	if (name[0] == '.') { /* e.g. .order */
+		return false;
+	}
+
+	snprintf(path, sizeof(path), "%s/screens/%u/dock/%s", home, scr, name);
 
 	return (stat(path, &st) == 0 && S_ISREG(st.st_mode));
 }
 
-static uint32_t dock_gravity(uint8_t scr, const char *name, uint8_t len)
+static uint32_t dock_flags(uint8_t scr, const char *name, uint8_t len)
 {
+	uint32_t flags = 0;
 	char *buf = NULL;
+
 	if (name[len] != '\0') {
-		buf = calloc(1, len + 1);
+		if (!(buf = calloc(1, len + 1)))
+			return 0;
 		strncpy(buf, name, len);
 		name = buf;
 	}
 
-	if (check_gravity(scr, name, "left-anchor")) {
-		ii("'%s' is left-anchor\n", name);
-		return (CLI_FLG_LANCHOR | CLI_FLG_DOCK);
-	} else if (check_gravity(scr, name, "right-anchor")) {
-		ii("'%s' is rigth-anchor\n", name);
-		return (CLI_FLG_RANCHOR | CLI_FLG_DOCK);
-	} else if (check_gravity(scr, name, "left-gravity")) {
-		ii("'%s' is left-gravity\n", name);
-		return (CLI_FLG_LDOCK | CLI_FLG_DOCK);
+	if (dock_listed(scr, name)) {
+		ii("'%s' is listed in dock order\n", name);
+		flags = CLI_FLG_DOCK;
+	} else if (dock_installed(scr, name)) {
+		ii("'%s' is installed dock\n", name);
+		flags = CLI_FLG_DOCK;
 	}
 
 	free(buf);
-	return 0;
+	return flags;
 }
 
 static uint32_t dock_window(char *path, const char *name, uint8_t len)
@@ -2619,7 +2677,7 @@ static uint32_t dock_window(char *path, const char *name, uint8_t len)
 		uint32_t flags;
 		struct screen *scr = list2screen(cur);
 
-		if ((flags = dock_gravity(scr->id, name, len))) {
+		if ((flags = dock_flags(scr->id, name, len))) {
 			return flags;
 		}
 	}
@@ -3627,53 +3685,89 @@ static xcb_window_t window_parent(xcb_window_t win)
 	return parent;
 }
 
+/* rank is position from left: not listed docks in order file come first,
+ * then listed ones in listed order; equal ranks keep order of appearance */
+static uint16_t dock_rank(struct client *cli, uint32_t *crc, uint16_t n)
+{
+	uint16_t i;
+
+	for (i = 0; i < n; i++) {
+		if (crc[i] == cli->dock_crc[0] || crc[i] == cli->dock_crc[1])
+			return i + 1;
+	}
+
+	return 0;
+}
+
+/* dock list is kept from right to left, i.e. first one is rightmost */
+static void sort_docks(struct screen *scr)
+{
+	uint32_t crc[DOCK_ORDER_MAX];
+	uint16_t n = read_dock_order(scr->id, crc, DOCK_ORDER_MAX);
+	struct list_head sorted;
+	struct list_head *cur, *tmp;
+
+	list_init(&sorted);
+
+	list_walk_safe(cur, tmp, &scr->dock) {
+		struct client *cli = list2cli(cur);
+		struct list_head *pos;
+
+		cli->dock_rank = dock_rank(cli, crc, n);
+		list_del(&cli->head);
+
+		/* later one with equal rank goes to the right */
+		list_walk(pos, &sorted) {
+			struct client *c = list2cli(pos);
+
+			if (c->dock_rank < cli->dock_rank ||
+			 (c->dock_rank == cli->dock_rank &&
+			  c->dock_seq < cli->dock_seq))
+				break;
+		}
+
+		list_add(pos, &cli->head); /* i.e. insert before pos */
+	}
+
+	list_walk_safe(cur, tmp, &sorted) {
+		list_del(cur);
+		list_add(&scr->dock, cur);
+	}
+}
+
 static void arrange_dock(struct screen *scr)
 {
 	struct list_head *cur, *tmp;
 	int16_t x;
-	struct client *lanchor = NULL;
-	struct client *ranchor = NULL;
+	struct client *rightmost = NULL;
 
 	scr->items[PANEL_AREA_DOCK].x = scr->w;
 	scr->items[PANEL_AREA_DOCK].w = 0;
 
 	x = scr->items[PANEL_AREA_DOCK].x;
 
-	list_walk_safe(cur, tmp, &scr->dock) { /* find l and r docks */
+	list_walk_safe(cur, tmp, &scr->dock) {
 		struct client *cli = list2cli(cur);
 
 		if (window_status(cli->win) == WIN_STATUS_UNKNOWN) { /* gone */
 			list_del(&cli->head);
 			list_del(&cli->list);
 			free(cli);
-			continue;
-		}
-
-		if (cli->flags & CLI_FLG_LANCHOR) {
-			lanchor = cli;
-		} else if (cli->flags & CLI_FLG_RANCHOR) {
-			ranchor = cli;
 		}
 	}
 
-	if (lanchor) {
-		list_del(&lanchor->head);
-		list_add(&scr->dock, &lanchor->head);
-	}
-
-	if (ranchor) {
-		list_del(&ranchor->head);
-		list_top(&scr->dock, &ranchor->head);
-	}
+	sort_docks(scr);
 
 	list_walk(cur, &scr->dock) {
 		struct client *cli = list2cli(cur);
 		uint16_t w;
 
-		if (cli == ranchor)
+		if (!rightmost) { /* only screen edge on its right */
+			rightmost = cli;
 			w = cli->w + tag_text_margin + BORDER_WIDTH;
-		else
+		} else {
 			w = cli->w + tag_text_margin * 3;
+		}
 
 		x -= w;
 		scr->items[PANEL_AREA_DOCK].w += w;
@@ -3703,17 +3797,36 @@ static void del_dock(struct client *cli)
 	arrange_dock(cli->scr);
 }
 
+/* the same names as matched in specialcrc(): WM_CLASS instance, WM_NAME */
+static void dock_names_crc(struct client *cli)
+{
+	xcb_atom_t atoms[] = { XCB_ATOM_WM_CLASS, XCB_ATOM_WM_NAME };
+	uint8_t i;
+
+	for (i = 0; i < ARRAY_SIZE(atoms); i++) {
+		struct sprop prop;
+
+		cli->dock_crc[i] = 0;
+		get_sprop(&prop, cli->win, atoms[i], UCHAR_MAX);
+
+		if (prop.ptr && prop.str && prop.len > 0)
+			cli->dock_crc[i] = crc32(prop.str,
+			 strnlen(prop.str, prop.len));
+
+		free(prop.ptr);
+	}
+}
+
 static void add_dock(struct client *cli, uint8_t bw)
 {
 	uint16_t h;
 
-	cli->scr = defscr;
+	static uint32_t seq;
 
-	if (cli->flags & CLI_FLG_LDOCK) {
-		list_add(&cli->scr->dock, &cli->head);
-	} else {
-		list_top(&cli->scr->dock, &cli->head);
-	}
+	cli->scr = defscr;
+	cli->dock_seq = seq++;
+	dock_names_crc(cli);
+	list_add(&cli->scr->dock, &cli->head); /* arrange_dock() sorts it */
 
 	list_add(&clients, &cli->list);
 

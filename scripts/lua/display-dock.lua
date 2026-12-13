@@ -15,7 +15,6 @@ function get_params()
 		fg = sys.get_color("normal-fg"),
 		control = os.getenv("FWM_ENV") .. "/docks/" .. name_,
 		screen = 0,
-		gravity = "left-gravity",
 	}
 end
 

@@ -14,17 +14,17 @@ xscreensaver-command
 "
 
 docks_="
-lock-dock.lua
-clock-dock.lua
-lan-dock.lua
-wlan-dock.lua
-bat-dock.lua
-ac-dock.lua
-sound-dock.lua
-usb-dock.lua
-display-dock.lua
-cpu-dock.lua
-xkb-dock.lua
+cpu-dock
+usb-dock
+lan-dock
+wlan-dock
+sound-dock
+display-dock
+ac-dock
+bat-dock
+lock-dock
+xkb-dock
+clock-dock
 "
 
 killall $tools 2>/dev/null
@@ -40,8 +40,10 @@ esac
 sleep 1
 
 for dock in $docks_; do
-	fwm-dock -s $FWM_HOME/scripts/lua/$dock
+	fwm-dock -s $FWM_HOME/scripts/lua/$dock.lua
 done
+
+echo "$docks_" > $FWM_HOME/screens/0/dock/.order
 
 if [ -f $HOME/bin/xkbmap ]; then
 	$HOME/bin/xkbmap

@@ -185,6 +185,13 @@ Customizations
   - _~/.fwm/popup/_
   - _~/.fwm/screens/0/dock/_
 
+* dock order: list dock names (window class instance or window name, e.g.
+  `bat-dock`), one per line from left to right, in
+  _~/.fwm/screens/0/dock/.order_; empty lines and lines starting with `#`
+  are ignored. The file is re-read whenever docks are re-arranged. Docks
+  which are not listed are placed before (left of) listed ones in order of
+  appearance.
+
 Credits
 -------
 
