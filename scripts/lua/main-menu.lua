@@ -62,7 +62,7 @@ local function show_main_menu()
 			.. "/scripts/lua/clipboard-menu.lua"
 			)
 	elseif fields[2] == "lock" then
-		sys.spawn("lock")
+		sys.spawn("xscreensaver-command -lock")
 	elseif fields[2] == "suspend" then
 		suspend.start_menu(menu)
 	elseif fields[2] == "exit" then

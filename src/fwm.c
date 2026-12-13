@@ -268,6 +268,15 @@ struct list_head screens;
 struct screen *curscr;
 struct screen *defscr;
 static xcb_screen_t *rootscr; /* root window details */
+
+/* While the screen is locked (screen-locked request, see lock-dock.lua) all
+ * windows are hidden and a black window covers the root, so nothing but the
+ * locker is visible even if something exposes what is behind it. */
+#define LOCK_DEFERRED_MAX 32
+static bool screen_locked_;
+static xcb_window_t lock_cover_ = XCB_WINDOW_NONE;
+static xcb_window_t lock_deferred_[LOCK_DEFERRED_MAX]; /* to map on unlock */
+static uint8_t lock_deferred_num_;
 static bool fresh_start;
 static uint16_t root_w;
 static uint16_t root_h;
@@ -3375,6 +3384,9 @@ static void show_windows(struct tag *tag, uint8_t focus)
 	struct arg arg = {0};
 	struct list_head *cur;
 
+	if (screen_locked_)
+		return; /* unlock_screen() shows them */
+
 	print_title(curscr, XCB_WINDOW_NONE); /* empty titlebar */
 
 	if (list_empty(&tag->clients)) {
@@ -3954,6 +3966,14 @@ static void map_window(xcb_window_t win, bool focus)
 {
 	xcb_get_geometry_reply_t *g;
 
+	if (screen_locked_) { /* do not show anything over the locker */
+		if (lock_deferred_num_ < LOCK_DEFERRED_MAX)
+			lock_deferred_[lock_deferred_num_++] = win;
+		else
+			ww("too many windows while locked, win %#x\n", win);
+		return;
+	}
+
 	g = xcb_get_geometry_reply(dpy, xcb_get_geometry(dpy, win), NULL);
 
 	if (g && focus) {
@@ -4356,7 +4376,7 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 
 	border_width(cli->win, border_w);
 
-	if (scr->tag != cli->tag) {
+	if (scr->tag != cli->tag || screen_locked_) { /* see unlock_screen() */
 		window_state(cli->win, XCB_ICCCM_WM_STATE_ICONIC);
 		xcb_unmap_window(dpy, cli->win);
 	} else {
@@ -4382,7 +4402,7 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	if (winflags & WIN_FLG_SCAN) {
 		cli->ts = time_us();
 	} else if (!(flags & CLI_FLG_PANEL) &&
-		   !(winflags & WIN_FLG_SCAN)) {
+		   !(winflags & WIN_FLG_SCAN) && !screen_locked_) {
 		struct arg arg = { .cli = cli, .kmap = NULL, };
 		arg.data = 1; /* do not update saved pointer coords */
 		raise_client(&arg);
@@ -4392,7 +4412,7 @@ static struct client *add_window(xcb_window_t win, uint8_t winflags)
 	xcb_flush(dpy);
 
 	/* workaround for some windows being not mapped at once */
-	if (!cli->pid) {
+	if (!cli->pid && !screen_locked_) {
 		ww("== remap win %#x ==\n", cli->win);
 		xcb_map_window(dpy, cli->win);
 		raise_window(cli->win);
@@ -5902,6 +5922,94 @@ static void move_tag_request(uint8_t scr_id, uint8_t tag_id, int dir)
 	}
 }
 
+static void lock_screen(void)
+{
+	struct list_head *cur;
+	uint32_t val[2];
+
+	if (screen_locked_)
+		return;
+
+	screen_locked_ = true;
+	lock_deferred_num_ = 0;
+	destroy_toolbox();
+
+	list_walk(cur, &screens) {
+		struct screen *scr = list2screen(cur);
+
+		if (scr->panel.win != XCB_WINDOW_NONE)
+			xcb_unmap_window(dpy, scr->panel.win);
+		if (scr->tag)
+			hide_windows(scr->tag); /* others are hidden already */
+	}
+
+	/* black cover at the bottom of the stack: above root background but
+	 * below the locker; max size so it stays big enough when outputs
+	 * change while locked */
+	lock_cover_ = xcb_generate_id(dpy);
+	val[0] = 0x000000;
+	val[1] = 1; /* override redirect: not managed */
+	xcb_create_window(dpy, XCB_COPY_FROM_PARENT, lock_cover_,
+	 rootscr->root, 0, 0, INT16_MAX, INT16_MAX, 0,
+	 XCB_WINDOW_CLASS_INPUT_OUTPUT, rootscr->root_visual,
+	 XCB_CW_BACK_PIXEL | XCB_CW_OVERRIDE_REDIRECT, val);
+	val[0] = XCB_STACK_MODE_BELOW; /* restack first, then map: no flash */
+	xcb_configure_window(dpy, lock_cover_, XCB_CONFIG_WINDOW_STACK_MODE,
+	 val);
+	xcb_map_window(dpy, lock_cover_);
+	xcb_flush(dpy);
+
+	ii("screen locked, windows hidden\n");
+}
+
+static void unlock_screen(void)
+{
+	struct list_head *cur;
+	uint8_t i;
+
+	/* also called on unblank without lock, then just show panels */
+	list_walk(cur, &screens) {
+		struct screen *scr = list2screen(cur);
+
+		if (scr->panel.win != XCB_WINDOW_NONE) {
+			/* unmapped panel lost its content: redraw all of it on
+			 * expose, its visibility state may look unchanged */
+			scr->panel.refresh = 1;
+			xcb_map_window(dpy, scr->panel.win);
+		}
+	}
+
+	if (!screen_locked_)
+		return;
+
+	screen_locked_ = false;
+
+	list_walk(cur, &screens) {
+		struct screen *scr = list2screen(cur);
+
+		if (scr->tag && scr != curscr)
+			show_windows(scr->tag, 0);
+	}
+
+	if (curscr && curscr->tag) /* last: it gets focus */
+		show_windows(curscr->tag, 1);
+
+	for (i = 0; i < lock_deferred_num_; i++) {
+		if (window_status(lock_deferred_[i]) != WIN_STATUS_UNKNOWN)
+			map_window(lock_deferred_[i], false);
+	}
+
+	lock_deferred_num_ = 0;
+
+	if (lock_cover_ != XCB_WINDOW_NONE) {
+		xcb_destroy_window(dpy, lock_cover_);
+		lock_cover_ = XCB_WINDOW_NONE;
+	}
+
+	xcb_flush(dpy);
+	ii("screen unlocked\n");
+}
+
 #define match(str0, str1) strncmp(str0, str1, sizeof(str1) - 1) == 0
 
 static void handle_user_request(int fd)
@@ -5932,13 +6040,9 @@ static void handle_user_request(int fd)
 	if (match(name.str, "reload-keys")) {
 		init_keys();
 	} else if (match(name.str, "screen-locked")) {
-		if (curscr != NULL) {
-			xcb_unmap_window(dpy, curscr->panel.win);
-		}
+		lock_screen();
 	} else if (match(name.str, "screen-unlocked")) {
-		if (curscr != NULL) {
-			xcb_map_window(dpy, curscr->panel.win);
-		}
+		unlock_screen();
 	} else if (match(name.str, "refresh-panel")) {
 		const char *arg = &name.str[sizeof("refresh-panel")];
 		if (arg != NULL) {
@@ -6645,8 +6749,8 @@ static void handle_visibility(xcb_visibility_notify_event_t *e)
 		ii("toolbox visibility: %s\n", visibilty_state_str(e->state));
 	}
 
-	// Keep unmanaged windows on top.
-	if (win2cli(e->window) == NULL) {
+	// Keep unmanaged windows on top, but never above the locker.
+	if (win2cli(e->window) == NULL && !screen_locked_) {
 		raise_window(e->window);
 		focus_window(e->window);
 	}
